@@ -56,8 +56,8 @@ export default function NetflixRow({ title, viewAllLink, movies }: NetflixRowPro
           }}
         >
           <div className="row__track" style={{ display: 'flex', gap: 10 }}>
-            {movies.map((movie) => (
-              <NetflixMovieCard key={movie.slug} movie={movie} />
+            {movies.map((movie, idx) => (
+              <NetflixMovieCard key={`${movie.slug || 'movie'}-${idx}`} movie={movie} />
             ))}
           </div>
         </div>

@@ -248,7 +248,7 @@ export default function MovieModal() {
                   <div className="modal__episodes-list" id="modal-episodes-list">
                     {serverEpisodes.map((ep, idx) => (
                       <Link
-                        key={ep.slug || idx}
+                        key={`${ep.slug || 'ep'}-${idx}`}
                         href={`/xem-phim/${movie.slug}?tap=${ep.slug}`}
                         onClick={closeModal}
                         className="modal__ep-link"
@@ -265,9 +265,9 @@ export default function MovieModal() {
                 <div className="modal__related-section" id="modal-related-section">
                   <h3 className="modal__related-title">Nội dung tương tự</h3>
                   <div className="modal__related-grid" id="modal-related-grid">
-                    {relatedMovies.map((rel) => (
+                    {relatedMovies.map((rel, idx) => (
                       <div
-                        key={rel.slug}
+                        key={`${rel.slug || 'rel'}-${idx}`}
                         className="modal__related-card"
                         onClick={() => openModal(rel.slug, false)}
                       >

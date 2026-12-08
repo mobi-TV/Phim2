@@ -745,7 +745,7 @@ export default function WatchClient({
                 const isSelected = (currentEpisode?.slug || selectedEpSlug) === ep.slug;
                 return (
                   <button
-                    key={ep.slug || idx}
+                    key={`${ep.slug || 'ep'}-${idx}`}
                     type="button"
                     onClick={() => setSelectedEpSlug(ep.slug)}
                     style={{
@@ -890,9 +890,9 @@ export default function WatchClient({
               <div>
                 <span style={{ color: 'var(--t3, #6d6d6d)', fontWeight: 600 }}>Thể loại:</span>
                 <div style={{ display: 'flex', flexWrap: 'wrap', gap: '6px', marginTop: '6px' }}>
-                  {movie.category.map((cat) => (
+                  {movie.category.map((cat, idx) => (
                     <Link
-                      key={cat.id || cat.slug}
+                      key={`${cat.id || cat.slug || 'cat'}-${idx}`}
                       href={`/the-loai/${cat.slug}`}
                       style={{
                         background: 'rgba(255,255,255,0.06)',

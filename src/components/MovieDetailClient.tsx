@@ -366,9 +366,9 @@ export default function MovieDetailClient({
                 <div style={{ gridColumn: '1 / -1' }}>
                   <span style={{ color: 'var(--t3, #6d6d6d)', fontWeight: 600 }}>Thể loại:</span>
                   <div style={{ display: 'flex', flexWrap: 'wrap', gap: '6px', marginTop: '6px' }}>
-                    {movie.category.map((cat) => (
+                    {movie.category.map((cat, idx) => (
                       <Link
-                        key={cat.id || cat.slug}
+                        key={`${cat.id || cat.slug || 'cat'}-${idx}`}
                         href={`/the-loai/${cat.slug}`}
                         style={{
                           background: 'rgba(255,255,255,0.06)',
@@ -438,7 +438,7 @@ export default function MovieDetailClient({
                 >
                   {server.server_data.map((ep, eIdx) => (
                     <Link
-                      key={ep.slug || eIdx}
+                      key={`${ep.slug || 'ep'}-${eIdx}`}
                       href={`/xem-phim/${movie.slug}?tap=${ep.slug}&server=${sIdx}`}
                       style={{
                         display: 'flex',

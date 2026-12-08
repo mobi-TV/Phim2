@@ -165,9 +165,9 @@ export default function SearchOverlay() {
           <span style={{ fontSize: '0.8rem', color: 'var(--t2)', alignSelf: 'center', marginRight: 4 }}>
             Tìm kiếm gần đây:
           </span>
-          {historyTags.map((tag) => (
+          {historyTags.map((tag, idx) => (
             <span
-              key={tag}
+              key={`${tag}-${idx}`}
               className="search-history-tag"
               onClick={() => {
                 setKeyword(tag);
@@ -203,9 +203,9 @@ export default function SearchOverlay() {
       {/* Grid results */}
       {results.length > 0 && (
         <div className="search-overlay__grid" id="search-grid">
-          {results.map((movie) => (
+          {results.map((movie, idx) => (
             <div
-              key={movie.slug}
+              key={`${movie.slug || 'search'}-${idx}`}
               className="search-card"
               onClick={() => {
                 setIsOpen(false);

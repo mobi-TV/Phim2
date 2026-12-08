@@ -56,7 +56,7 @@ export default function TopRankRow({ title, movies }: TopRankRowProps) {
 
               return (
                 <Link
-                  key={movie.slug}
+                  key={`${movie.slug || 'top'}-${idx}`}
                   href={`/phim/${movie.slug}`}
                   className="top10-card"
                   style={{ textDecoration: 'none' }}

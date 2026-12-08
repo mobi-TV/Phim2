@@ -15,12 +15,23 @@ export interface MyListItem {
   addedAt: number;
 }
 
+function dedupeBySlug<T extends { slug?: string }>(items: unknown): T[] {
+  if (!Array.isArray(items)) return [];
+  const seen = new Set<string>();
+  return items.filter((item): item is T => {
+    const slug = typeof item?.slug === 'string' ? item.slug.trim() : '';
+    if (!slug || seen.has(slug)) return false;
+    seen.add(slug);
+    return true;
+  });
+}
+
 export function useMyList() {
   const [list, setList] = useState<MyListItem[]>(() => {
     if (typeof window === 'undefined') return [];
     try {
       const item = window.localStorage.getItem('lphim_mylist');
-      return item ? JSON.parse(item) : [];
+      return item ? dedupeBySlug<MyListItem>(JSON.parse(item)) : [];
     } catch {
       return [];
     }
@@ -31,7 +42,7 @@ export function useMyList() {
     try {
       const item = window.localStorage.getItem('lphim_mylist');
       if (item) {
-        setList(JSON.parse(item));
+        setList(dedupeBySlug<MyListItem>(JSON.parse(item)));
       }
     } catch (e) {
       console.error(e);

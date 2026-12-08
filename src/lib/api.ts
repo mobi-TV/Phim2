@@ -170,7 +170,16 @@ export function isAdultMovie(movie: any): boolean {
 
 export function filterSafeMovies<T extends MovieItem>(movies: T[]): T[] {
   if (!Array.isArray(movies)) return [];
-  return movies.filter((m) => !isAdultMovie(m));
+  const seenSlugs = new Set<string>();
+  return movies.filter((m) => {
+    if (!m || isAdultMovie(m)) return false;
+    const slug = (m.slug || '').trim();
+    if (slug) {
+      if (seenSlugs.has(slug)) return false;
+      seenSlugs.add(slug);
+    }
+    return true;
+  });
 }
 
 /**

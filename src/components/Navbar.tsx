@@ -247,9 +247,9 @@ export default function Navbar() {
                       <div style={{ fontSize: '0.82rem' }}>Đang tìm kiếm phim...</div>
                     </div>
                   ) : searchResults.length > 0 ? (
-                    searchResults.map((item) => (
+                    searchResults.map((item, idx) => (
                       <div
-                        key={item.slug}
+                        key={`${item.slug || 'nav-search'}-${idx}`}
                         onClick={() => {
                           setIsSearchOpen(false);
                           router.push(`/phim/${item.slug}`);

@@ -72,7 +72,14 @@ export default function BrowseMoviesView({
 
   // Process movies based on filter & sort
   const displayedMovies = useMemo(() => {
-    let result = [...initialMovies];
+    const seen = new Set<string>();
+    let result = initialMovies.filter((m) => {
+      const slug = (m.slug || '').trim();
+      if (!slug) return true;
+      if (seen.has(slug)) return false;
+      seen.add(slug);
+      return true;
+    });
 
     // 1. Filter by Year
     if (yearFilter !== 'all') {
@@ -241,8 +248,8 @@ export default function BrowseMoviesView({
       {/* Movies Grid or Empty State */}
       {displayedMovies.length > 0 ? (
         <div className="browse__grid" id="browse-grid">
-          {displayedMovies.map((movie) => (
-            <BrowseCard key={movie.slug} movie={movie} />
+          {displayedMovies.map((movie, idx) => (
+            <BrowseCard key={`${(movie.slug || 'movie').trim()}-${idx}`} movie={movie} />
           ))}
         </div>
       ) : (

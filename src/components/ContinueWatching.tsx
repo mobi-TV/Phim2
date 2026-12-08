@@ -55,7 +55,7 @@ export function ContinueWatching() {
           }}
         >
           <div className="row__track" style={{ display: 'flex', gap: '14px' }}>
-            {history.map((item) => {
+            {history.map((item, idx) => {
               const poster = getImageUrl(item.poster_url || item.thumb_url);
               const progressPct =
                 item.duration > 0
@@ -70,7 +70,7 @@ export function ContinueWatching() {
 
               return (
                 <div
-                  key={item.slug}
+                  key={`${item.slug || 'history'}-${idx}`}
                   className="continue-card"
                   style={{
                     position: 'relative',

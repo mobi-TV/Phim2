@@ -15,12 +15,23 @@ export interface WatchHistoryItem {
   updated_at: number;
 }
 
+function dedupeHistory(items: unknown): WatchHistoryItem[] {
+  if (!Array.isArray(items)) return [];
+  const seen = new Set<string>();
+  return items.filter((item): item is WatchHistoryItem => {
+    const slug = typeof item?.slug === 'string' ? item.slug.trim() : '';
+    if (!slug || seen.has(slug)) return false;
+    seen.add(slug);
+    return true;
+  });
+}
+
 export function useWatchHistory() {
   const [history, setHistory] = useState<WatchHistoryItem[]>(() => {
     if (typeof window === 'undefined') return [];
     try {
       const item = window.localStorage.getItem('lphim_history');
-      return item ? JSON.parse(item) : [];
+      return item ? dedupeHistory(JSON.parse(item)) : [];
     } catch {
       return [];
     }
@@ -31,7 +42,7 @@ export function useWatchHistory() {
     try {
       const item = window.localStorage.getItem('lphim_history');
       if (item) {
-        setHistory(JSON.parse(item));
+        setHistory(dedupeHistory(JSON.parse(item)));
       }
     } catch (e) {
       console.error(e);

@@ -91,9 +91,9 @@ export default function MyListClient() {
         <div style={{ padding: '0 24px' }}>
           {list.length > 0 ? (
             <div className="browse__grid" id="browse-grid">
-              {list.map((item) => (
+              {list.map((item, idx) => (
                 <BrowseCard
-                  key={item.slug}
+                  key={`${item.slug || 'saved'}-${idx}`}
                   movie={{
                     slug: item.slug,
                     name: item.name,
@@ -136,7 +136,7 @@ export default function MyListClient() {
                 gap: 16,
               }}
             >
-              {history.map((item) => {
+              {history.map((item, idx) => {
                 const poster = getImageUrl(item.poster_url || item.thumb_url);
                 const progressPct =
                   item.duration > 0
@@ -151,7 +151,7 @@ export default function MyListClient() {
 
                 return (
                   <div
-                    key={item.slug}
+                    key={`${item.slug || 'hist'}-${idx}`}
                     style={{
                       position: 'relative',
                       borderRadius: 10,

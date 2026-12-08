@@ -50,8 +50,8 @@ export default async function SearchPage({ searchParams }: SearchPageProps) {
 
       {movies.length > 0 ? (
         <div className="browse__grid" id="browse-grid">
-          {movies.map((movie) => (
-            <BrowseCard key={movie.slug} movie={movie} />
+          {movies.map((movie, idx) => (
+            <BrowseCard key={`${movie.slug || 'search'}-${idx}`} movie={movie} />
           ))}
         </div>
       ) : (
