@@ -22,7 +22,7 @@ export function ChangelogModal() {
     >
       <div className="notification-modal__content">
         <div className="notification-modal__header">
-          <h3><i className="fas fa-bell"></i> Nhật Ký Cập Nhật LPhim</h3>
+          <h3><i className="fas fa-bell"></i> Nhật Ký Cập Nhật Núi Phim</h3>
           <button
             className="notification-modal__close"
             id="notification-close"

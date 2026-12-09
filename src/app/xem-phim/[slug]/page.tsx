@@ -22,12 +22,12 @@ export async function generateMetadata({ params }: WatchPageProps) {
       .split('-')
       .map((w) => w.charAt(0).toUpperCase() + w.slice(1))
       .join(' ');
-    return { title: `Đang xem: ${formattedTitle} - Full HD Vietsub | LPHIM` };
+    return { title: `Đang xem: ${formattedTitle} - Full HD Vietsub | NÚI PHIM` };
   }
 
   return {
-    title: `Đang xem: ${data.movie.name} - Full HD Vietsub | LPHIM`,
-    description: `Xem phim ${data.movie.name} chất lượng cao trực tuyến miễn phí tại LPhim`,
+    title: `Đang xem: ${data.movie.name} - Full HD Vietsub | NÚI PHIM`,
+    description: `Xem phim ${data.movie.name} chất lượng cao trực tuyến miễn phí tại Núi Phim`,
   };
 }
 

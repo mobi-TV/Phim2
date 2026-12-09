@@ -1,0 +1,792 @@
+/**
+ * PHIMHD STREMIO / NUVIO ADDON SOURCE MODULE
+ * Tích hợp nguồn phim chuẩn Stremio Addon Protocol từ https://phimhd.onrender.com
+ * - Tự động đọc và cache /manifest.json (45 phút trong RAM) để nhận diện idPrefixes & catalogs
+ * - Bảo vệ Cold Start Render bắt buộc với AbortSignal.timeout(6500) trên MỌI request
+ * - Chuẩn hóa Catalog, Search, Meta, Stream, tách nhãn Vietsub / Thuyết Minh / Lồng Tiếng + 4K / 1080p / FHD
+ * - Hỗ trợ trích xuất subtitles (.vtt/.srt) và chuyển tiếp behaviorHints.proxyHeaders qua /proxy/hls
+ */
+
+const fs = require("fs");
+const path = require("path");
+const { resolveReadablePath } = require("./common-utils");
+const rophimCatalog = require("./rophim-catalog-source");
+
+const DEFAULT_PHIMHD_BASE = "https://phimhd.onrender.com";
+const REQUEST_TIMEOUT_MS = 6500;
+const MANIFEST_CACHE_TTL_MS = 45 * 60 * 1000; // 45 phút
+const STREAM_CACHE_TTL_MS = 10 * 60 * 1000;   // 10 phút
+const META_CACHE_TTL_MS = 30 * 60 * 1000;     // 30 phút
+const COLD_START_COOLDOWN_MS = 20 * 1000;     // 20 giây giảm tải khi Render đang sleep
+
+const DEFAULT_HEADERS = {
+    "Accept": "application/json, text/plain, */*",
+    "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/128.0.0.0 Safari/537.36"
+};
+
+let manifestCache = {
+    baseUrl: "",
+    data: null,
+    fetchedAt: 0
+};
+let lastColdStartAbortAt = 0;
+
+const metaCache = new Map();
+const streamCache = new Map();
+
+function getPhimHdBaseUrl() {
+    const possiblePaths = [
+        resolveReadablePath(path.join(__dirname, "api_endpoints.json")),
+        path.join(__dirname, "api_endpoints.json"),
+        path.join(process.cwd(), "api_endpoints.json")
+    ];
+    for (const p of possiblePaths) {
+        try {
+            if (fs.existsSync(p)) {
+                const json = JSON.parse(fs.readFileSync(p, "utf-8"));
+                if (json && typeof json.phimhd === "string" && json.phimhd.trim()) {
+                    return json.phimhd.trim().replace(/\/+$/, "");
+                }
+            }
+        } catch (_) {}
+    }
+    return DEFAULT_PHIMHD_BASE;
+}
+
+function isCoolingDownFromColdStart() {
+    return lastColdStartAbortAt > 0 && (Date.now() - lastColdStartAbortAt) < COLD_START_COOLDOWN_MS;
+}
+
+function stripVietnameseTones(str) {
+    if (!str) return "";
+    return String(str)
+        .normalize("NFD")
+        .replace(/[\u0300-\u036f]/g, "")
+        .replace(/đ/g, "d")
+        .replace(/Đ/g, "D")
+        .toLowerCase()
+        .replace(/[^a-z0-9\s]/g, " ")
+        .replace(/\s+/g, " ")
+        .trim();
+}
+
+function cleanDisplayTitle(rawName) {
+    if (!rawName) return "";
+    return String(rawName)
+        .replace(/\s*-\s*(vietsub|thuyết minh|thuyet minh|lồng tiếng|long tieng|hd|fhd|4k).*$/i, "")
+        .replace(/\s*\(\d{4}\)?\s*$/i, "")
+        .trim();
+}
+
+function extractYearFromText(text) {
+    if (!text) return "";
+    const m = String(text).match(/\b(19[5-9]\d|20[0-3]\d)\b/);
+    return m ? m[1] : "";
+}
+
+function encodePhimHdId(rawAddonId) {
+    const clean = String(rawAddonId || "").trim();
+    if (!clean) return "";
+    if (/^[a-zA-Z0-9_.-]+$/.test(clean)) {
+        return `phimhd_${clean}`;
+    }
+    return `phimhd_b64_${Buffer.from(clean, "utf8").toString("base64url")}`;
+}
+
+function decodePhimHdId(prefixedId) {
+    const raw = String(prefixedId || "").trim();
+    if (raw.startsWith("phimhd_b64_")) {
+        try {
+            return Buffer.from(raw.slice("phimhd_b64_".length), "base64url").toString("utf8");
+        } catch (_) {
+            return raw.slice("phimhd_b64_".length);
+        }
+    }
+    if (raw.startsWith("phimhd_")) {
+        return raw.slice("phimhd_".length);
+    }
+    return raw;
+}
+
+async function fetchJsonWithTimeout(url, timeoutMs = REQUEST_TIMEOUT_MS, maxCapMs = REQUEST_TIMEOUT_MS) {
+    const safeTimeout = Math.min(Math.max(Number(timeoutMs) || REQUEST_TIMEOUT_MS, 1500), Math.max(REQUEST_TIMEOUT_MS, Number(maxCapMs) || REQUEST_TIMEOUT_MS));
+    try {
+        const res = await fetch(url, {
+            method: "GET",
+            headers: DEFAULT_HEADERS,
+            signal: AbortSignal.timeout(safeTimeout)
+        });
+        if (!res.ok) {
+            return { ok: false, status: res.status, data: null };
+        }
+        const contentType = String(res.headers.get("content-type") || "").toLowerCase();
+        const text = await res.text();
+        if (!text || (!contentType.includes("json") && !text.trim().startsWith("{") && !text.trim().startsWith("["))) {
+            return { ok: false, status: res.status, data: null };
+        }
+        const data = JSON.parse(text);
+        lastColdStartAbortAt = 0;
+        return { ok: true, status: res.status, data };
+    } catch (err) {
+        const msg = String(err?.name || err?.message || "").toLowerCase();
+        if (msg.includes("timeout") || msg.includes("abort") || msg.includes("fetch failed")) {
+            lastColdStartAbortAt = Date.now();
+        }
+        return { ok: false, status: 0, data: null, timedOut: msg.includes("timeout") || msg.includes("abort") };
+    }
+}
+
+/**
+ * Tự động tải và cache manifest.json từ phimhd.onrender.com (45 phút)
+ */
+async function getPhimHdManifest(forceRefresh = false, opts = {}) {
+    const baseUrl = getPhimHdBaseUrl();
+    const now = Date.now();
+    if (
+        !forceRefresh &&
+        manifestCache.data &&
+        manifestCache.baseUrl === baseUrl &&
+        (now - manifestCache.fetchedAt) < MANIFEST_CACHE_TTL_MS
+    ) {
+        return manifestCache.data;
+    }
+
+    const reqTimeout = Number(opts?.timeoutMs) || REQUEST_TIMEOUT_MS;
+    const capMs = opts?.allowDuringCooldown ? 12000 : REQUEST_TIMEOUT_MS;
+    const res = await fetchJsonWithTimeout(`${baseUrl}/manifest.json`, reqTimeout, capMs);
+    if (res.ok && res.data && typeof res.data === "object") {
+        const normalized = {
+            id: res.data.id || "community.phimhd.addon",
+            name: res.data.name || "PhimHD",
+            version: res.data.version || "1.0.0",
+            types: Array.isArray(res.data.types) ? res.data.types : ["movie", "series"],
+            resources: Array.isArray(res.data.resources) ? res.data.resources : ["catalog", "meta", "stream"],
+            idPrefixes: Array.isArray(res.data.idPrefixes) ? res.data.idPrefixes : [],
+            catalogs: Array.isArray(res.data.catalogs) ? res.data.catalogs : [],
+            baseUrl
+        };
+        manifestCache = { baseUrl, data: normalized, fetchedAt: now };
+        return normalized;
+    }
+
+    return manifestCache.data || null;
+}
+
+function getSearchCatalogForType(manifest, type = "movie") {
+    const catalogs = manifest?.catalogs || [];
+    const targetType = type === "series" ? "series" : "movie";
+    const supportsSearch = (c) =>
+        Array.isArray(c.extra) && c.extra.some((e) => e && e.name === "search");
+
+    return (
+        catalogs.find((c) => c.type === targetType && supportsSearch(c) && /search/i.test(String(c.id || ""))) ||
+        catalogs.find((c) => c.type === targetType && supportsSearch(c)) ||
+        catalogs.find((c) => supportsSearch(c)) ||
+        null
+    );
+}
+
+function getBrowseCatalogForType(manifest, type = "movie") {
+    const catalogs = manifest?.catalogs || [];
+    const targetType = type === "series" ? "series" : "movie";
+    return (
+        catalogs.find((c) => c.type === targetType && !/search/i.test(String(c.id || "")) && !(c.extra || []).some((e) => e?.isRequired)) ||
+        catalogs.find((c) => !/search/i.test(String(c.id || "")) && !(c.extra || []).some((e) => e?.isRequired)) ||
+        catalogs[0] ||
+        null
+    );
+}
+
+function normalizePhimHdMetaPreview(item, fallbackType = "movie") {
+    if (!item || !item.id || !item.name) return null;
+    const itemType = item.type === "series" ? "series" : (item.type === "movie" ? "movie" : fallbackType);
+    const rawName = String(item.name).trim();
+    const year = extractYearFromText(item.releaseInfo || item.year || rawName);
+    const poster = typeof item.poster === "string" && item.poster.startsWith("http") ? item.poster : "";
+    const background = (typeof item.background === "string" && item.background.startsWith("http") ? item.background : "") || poster;
+
+    const audioHint = /thuyết\s*minh|thuyet\s*minh/i.test(rawName)
+        ? "Thuyết Minh"
+        : (/lồng\s*tiếng|long\s*tieng/i.test(rawName) ? "Lồng Tiếng" : "Vietsub");
+
+    return {
+        id: encodePhimHdId(item.id),
+        rawAddonId: String(item.id),
+        type: itemType,
+        name: cleanDisplayTitle(rawName) || rawName,
+        rawTitle: rawName,
+        origin_name: "",
+        originName: "",
+        poster,
+        background,
+        year: year || undefined,
+        releaseInfo: year || undefined,
+        episodeCurrent: itemType === "series" ? "Tập Mới" : "FULL",
+        quality: /\b4k\b/i.test(rawName) ? "4K" : "FHD",
+        lang: audioHint,
+        posterShape: item.posterShape || "poster",
+        description: item.description ? String(item.description) : `${rawName} • [PhimHD]`,
+        source: "PhimHD"
+    };
+}
+
+/**
+ * Gọi Catalog hoặc Search Catalog từ phimhd.onrender.com
+ */
+async function fetchPhimHdCatalog({ type = "movie", catalogId = "", search = "", skip = 0, allowDuringCooldown = false, timeoutMs = REQUEST_TIMEOUT_MS } = {}) {
+    if (!allowDuringCooldown && isCoolingDownFromColdStart()) return [];
+    const manifest = await getPhimHdManifest(false, { allowDuringCooldown, timeoutMs });
+    if (!manifest) return [];
+
+    const targetType = type === "series" ? "series" : "movie";
+    const chosenCatalog = catalogId
+        ? { id: catalogId, type: targetType }
+        : (search ? getSearchCatalogForType(manifest, targetType) : getBrowseCatalogForType(manifest, targetType));
+
+    if (!chosenCatalog || !chosenCatalog.id) return [];
+
+    const extraParts = [];
+    if (search && String(search).trim()) {
+        extraParts.push(`search=${encodeURIComponent(String(search).trim())}`);
+    }
+    if (Number(skip) > 0) {
+        extraParts.push(`skip=${Number(skip)}`);
+    }
+
+    const extraSegment = extraParts.length > 0 ? `/${extraParts.join("&")}` : "";
+    const url = `${manifest.baseUrl}/catalog/${encodeURIComponent(chosenCatalog.type || targetType)}/${encodeURIComponent(chosenCatalog.id)}${extraSegment}.json`;
+
+    const capMs = allowDuringCooldown ? 12000 : REQUEST_TIMEOUT_MS;
+    const res = await fetchJsonWithTimeout(url, timeoutMs, capMs);
+    if (!res.ok || !Array.isArray(res.data?.metas)) return [];
+
+    return res.data.metas
+        .map((m) => normalizePhimHdMetaPreview(m, chosenCatalog.type || targetType))
+        .filter(Boolean);
+}
+
+/**
+ * Tìm kiếm đồng thời cả movie và series trên phimhd.onrender.com
+ */
+async function searchPhimHd(keyword, type = "all") {
+    const cleanKw = String(keyword || "").trim();
+    if (!cleanKw) return [];
+
+    const typesToQuery = type === "movie" ? ["movie"] : (type === "series" ? ["series"] : ["movie", "series"]);
+    const tasks = [
+        rophimCatalog.searchRoPhim(cleanKw, 12).catch(() => []),
+        ...(!isCoolingDownFromColdStart()
+            ? typesToQuery.map((t) => fetchPhimHdCatalog({ type: t, search: cleanKw }))
+            : [])
+    ];
+    const settled = await Promise.allSettled(tasks);
+
+    const results = [];
+    const seen = new Set();
+    settled.forEach((r) => {
+        if (r.status === "fulfilled" && Array.isArray(r.value)) {
+            r.value.forEach((item) => {
+                if (item && !seen.has(item.id)) {
+                    seen.add(item.id);
+                    results.push(item);
+                }
+            });
+        }
+    });
+    return results;
+}
+
+/**
+ * Chuẩn hóa metadata chi tiết từ /meta/{type}/{id}.json
+ */
+async function fetchPhimHdMeta(type = "movie", id = "") {
+    if (!id) return null;
+    const rawId = String(id).trim();
+    if (rawId.startsWith("phimhd_rophim_") || rawId.startsWith("rophim_")) {
+        return rophimCatalog.fetchRoPhimMeta(rawId);
+    }
+    const addonId = decodePhimHdId(rawId);
+    if (!addonId) return null;
+
+    const targetType = type === "series" ? "series" : "movie";
+    const cacheKey = `${targetType}:${addonId}`;
+    const cached = metaCache.get(cacheKey);
+    if (cached && (Date.now() - cached.fetchedAt) < META_CACHE_TTL_MS) {
+        return cached.meta;
+    }
+
+    const baseUrl = getPhimHdBaseUrl();
+    const url = `${baseUrl}/meta/${encodeURIComponent(targetType)}/${encodeURIComponent(addonId)}.json`;
+    const res = await fetchJsonWithTimeout(url, REQUEST_TIMEOUT_MS);
+
+    let rawMeta = res.ok && res.data?.meta && typeof res.data.meta === "object" && Object.keys(res.data.meta).length > 0
+        ? res.data.meta
+        : null;
+
+    // Thử đảo movie <-> series nếu addon phân loại ngược
+    if (!rawMeta) {
+        const altType = targetType === "series" ? "movie" : "series";
+        const altRes = await fetchJsonWithTimeout(
+            `${baseUrl}/meta/${encodeURIComponent(altType)}/${encodeURIComponent(addonId)}.json`,
+            REQUEST_TIMEOUT_MS
+        );
+        if (altRes.ok && altRes.data?.meta && typeof altRes.data.meta === "object" && Object.keys(altRes.data.meta).length > 0) {
+            rawMeta = altRes.data.meta;
+        }
+    }
+
+    if (!rawMeta || !rawMeta.name) return null;
+
+    const resolvedType = rawMeta.type === "series" || (Array.isArray(rawMeta.videos) && rawMeta.videos.length > 1)
+        ? "series"
+        : "movie";
+    const prefixedId = rawId.startsWith("phimhd_") ? rawId : encodePhimHdId(addonId);
+    const year = extractYearFromText(rawMeta.releaseInfo || rawMeta.year || rawMeta.name);
+    const poster = typeof rawMeta.poster === "string" && rawMeta.poster.startsWith("http") ? rawMeta.poster : "";
+    const background = (typeof rawMeta.background === "string" && rawMeta.background.startsWith("http") ? rawMeta.background : "") || poster;
+
+    const normalizedMeta = {
+        id: prefixedId,
+        rawAddonId: addonId,
+        type: resolvedType,
+        name: cleanDisplayTitle(rawMeta.name) || rawMeta.name,
+        rawTitle: rawMeta.name,
+        originName: rawMeta.originName || rawMeta.original_name || "",
+        poster,
+        background,
+        description: rawMeta.description ? String(rawMeta.description).replace(/<[^>]*>?/gm, "") : "",
+        releaseInfo: year || String(rawMeta.releaseInfo || ""),
+        genres: Array.isArray(rawMeta.genres) && rawMeta.genres.length > 0 ? rawMeta.genres : ["Phim"],
+        country: rawMeta.country ? (Array.isArray(rawMeta.country) ? rawMeta.country : [rawMeta.country]) : [],
+        duration: rawMeta.runtime || "",
+        imdb_id: rawMeta.imdb_id || (String(addonId).startsWith("tt") ? addonId : undefined),
+        behaviorHints: {
+            ...(rawMeta.behaviorHints || {}),
+            defaultVideoId: prefixedId
+        }
+    };
+
+    if (Array.isArray(rawMeta.videos) && rawMeta.videos.length > 0) {
+        normalizedMeta.videos = rawMeta.videos.map((v, idx) => {
+            const season = Number(v.season) || 1;
+            const episode = Number(v.episode) || (idx + 1);
+            const rawVid = String(v.id || addonId);
+            return {
+                id: encodePhimHdId(rawVid),
+                rawAddonVideoId: rawVid,
+                title: v.title || v.name || `Tập ${episode}`,
+                season,
+                episode,
+                released: v.released || new Date(parseInt(year, 10) || 2025, 0, 1).toISOString(),
+                thumbnail: v.thumbnail || poster || undefined
+            };
+        });
+        if (resolvedType === "movie" && normalizedMeta.videos.length === 1) {
+            normalizedMeta.behaviorHints.defaultVideoId = normalizedMeta.videos[0].id;
+        }
+    }
+
+    metaCache.set(cacheKey, { fetchedAt: Date.now(), meta: normalizedMeta });
+    return normalizedMeta;
+}
+
+function detectAudioAndQuality(rawName, rawTitle, contextTitle = "") {
+    const combined = `${rawName || ""} ${rawTitle || ""} ${contextTitle || ""}`.toLowerCase();
+
+    let audioLabel = "Vietsub";
+    let isTm = false;
+    let isLt = false;
+    if (/(thuyết\s*minh|thuyet\s*minh|\btm\b)/i.test(combined)) {
+        audioLabel = "Thuyết Minh";
+        isTm = true;
+    } else if (/(lồng\s*tiếng|long\s*tieng|\blt\b|dubbed)/i.test(combined)) {
+        audioLabel = "Lồng Tiếng";
+        isLt = true;
+    } else if (/(vietsub|phụ\s*đề|phu\s*de|\bsub\b)/i.test(combined)) {
+        audioLabel = "Vietsub";
+    }
+
+    let qualityLabel = "FHD";
+    if (/\b(2160p|4k|uhd)\b/i.test(combined)) {
+        qualityLabel = "4K";
+    } else if (/\b(1080p|fhd|full\s*hd)\b/i.test(combined)) {
+        qualityLabel = "1080p";
+    } else if (/\b(720p)\b/i.test(combined)) {
+        qualityLabel = "720p";
+    } else if (/\b(hd)\b/i.test(combined)) {
+        qualityLabel = "HD";
+    }
+
+    return { audioLabel, qualityLabel, isTm, isLt };
+}
+
+function normalizeAddonSubtitles(rawSubs) {
+    if (!Array.isArray(rawSubs)) return [];
+    const seen = new Set();
+    const tracks = [];
+    rawSubs.forEach((sub, idx) => {
+        const url = typeof sub === "string" ? sub : (sub?.url || sub?.file || "");
+        if (!url || !/^https?:\/\//i.test(url) || seen.has(url)) return;
+        seen.add(url);
+        const lang = String(sub?.lang || sub?.language || "vi").toLowerCase();
+        const isVtt = /\.vtt(\?|$)/i.test(url) || String(sub?.format || "").toLowerCase() === "vtt";
+        tracks.push({
+            id: sub?.id || `phimhd_sub_${idx}_${lang}`,
+            url,
+            lang: lang === "vie" ? "vi" : lang,
+            language: lang === "vie" ? "vi" : lang,
+            label: sub?.label || sub?.name || (lang.startsWith("vi") ? "🇻🇳 Tiếng Việt (PhimHD)" : `Phụ đề (${lang.toUpperCase()})`),
+            format: isVtt ? "vtt" : "srt"
+        });
+    });
+    return tracks;
+}
+
+function buildHlsProxyUrl(hostUrl, streamUrl, reqHeaders = {}) {
+    if (!hostUrl || !streamUrl) return streamUrl;
+    const params = new URLSearchParams();
+    params.set("url", streamUrl);
+    const ref = reqHeaders.Referer || reqHeaders.referer || "";
+    const ua = reqHeaders["User-Agent"] || reqHeaders["user-agent"] || "";
+    const origin = reqHeaders.Origin || reqHeaders.origin || "";
+    if (ref) params.set("ref", ref);
+    if (ua) params.set("ua", ua);
+    if (origin) params.set("origin", origin);
+    return `${hostUrl.replace(/\/+$/, "")}/proxy/hls?${params.toString()}`;
+}
+
+function normalizePhimHdStream(rawStream, { hostUrl = "", contextTitle = "", index = 0 } = {}) {
+    if (!rawStream || typeof rawStream !== "object") return null;
+
+    const rawUrl = typeof rawStream.url === "string" ? rawStream.url.trim() : "";
+    const rawExternal = typeof rawStream.externalUrl === "string" ? rawStream.externalUrl.trim() : "";
+    const targetUrl = rawUrl || rawExternal;
+    if (!targetUrl || !/^https?:\/\//i.test(targetUrl)) return null;
+
+    const isDirectM3u8 = /\.m3u8(\?|$)/i.test(targetUrl) || targetUrl.toLowerCase().includes("m3u8");
+    const isDirectMp4 = /\.(mp4|mkv|webm)(\?|$)/i.test(targetUrl);
+    const isDirectMedia = Boolean(rawUrl && (isDirectM3u8 || isDirectMp4 || !rawExternal));
+
+    const { audioLabel, qualityLabel, isTm, isLt } = detectAudioAndQuality(
+        rawStream.name,
+        rawStream.title || rawStream.description,
+        contextTitle
+    );
+
+    const proxyReqHeaders = rawStream.behaviorHints?.proxyHeaders?.request || null;
+    const hasCustomProxyHeaders = Boolean(
+        proxyReqHeaders &&
+        typeof proxyReqHeaders === "object" &&
+        Object.keys(proxyReqHeaders).length > 0
+    );
+
+    const subtitles = normalizeAddonSubtitles(rawStream.subtitles);
+    const rawLabel = String(rawStream.title || rawStream.description || rawStream.name || `SV${index + 1}`)
+        .replace(/\s+/g, " ")
+        .trim();
+
+    let finalUrl = rawUrl;
+    let proxied = false;
+    if (isDirectM3u8 && hasCustomProxyHeaders && hostUrl && !rawUrl.includes("/proxy/hls")) {
+        finalUrl = buildHlsProxyUrl(hostUrl, rawUrl, proxyReqHeaders);
+        proxied = true;
+    }
+
+    const baseStream = {
+        name: isDirectMedia
+            ? `[PhimHD Fast] ${audioLabel} #${index + 1}`
+            : `[PhimHD Embed] ${audioLabel} #${index + 1}`,
+        title: `[${audioLabel}] [${qualityLabel}] ${rawLabel}${proxied ? " • [Proxy]" : ""}`,
+        isVietnamese: true,
+        isTm: isTm || isLt,
+        isVietsub: !isTm && !isLt,
+        isDirect: isDirectMedia,
+        isM3u8: isDirectM3u8,
+        sourceProvider: "PhimHD",
+        qualityLabel,
+        audioLabel
+    };
+
+    if (isDirectMedia) {
+        baseStream.url = finalUrl;
+        if (proxied) baseStream.originalUrl = rawUrl;
+    } else {
+        baseStream.externalUrl = targetUrl;
+        baseStream.embedUrl = targetUrl;
+        baseStream.isEmbed = true;
+    }
+
+    if (subtitles.length > 0) {
+        baseStream.subtitles = subtitles;
+    }
+
+    if (rawStream.behaviorHints && typeof rawStream.behaviorHints === "object") {
+        baseStream.behaviorHints = { ...rawStream.behaviorHints };
+    }
+
+    return baseStream;
+}
+
+function scoreTitleMatch(candidateName, targetTitles = [], targetYear = null) {
+    const candClean = stripVietnameseTones(cleanDisplayTitle(candidateName));
+    const candFull = stripVietnameseTones(candidateName);
+    if (!candClean) return 0;
+
+    const candYear = parseInt(extractYearFromText(candidateName), 10);
+    const tgtYear = parseInt(String(targetYear || "").slice(0, 4), 10);
+    if (tgtYear && candYear && Math.abs(tgtYear - candYear) > 1) {
+        return 0;
+    }
+
+    let best = 0;
+    for (const t of targetTitles) {
+        const norm = stripVietnameseTones(cleanDisplayTitle(t));
+        if (!norm || norm.length < 2) continue;
+
+        if (candClean === norm || candFull === norm) {
+            best = Math.max(best, 100);
+            continue;
+        }
+        if (candFull.includes(norm) && norm.length >= 4) {
+            const ratio = norm.length / Math.max(candClean.length, norm.length);
+            if (ratio >= 0.45) {
+                best = Math.max(best, 75 + Math.round(ratio * 20));
+            }
+        }
+        const normTokens = norm.split(" ").filter((w) => w.length >= 2);
+        const candTokens = new Set(candFull.split(" ").filter((w) => w.length >= 2));
+        if (normTokens.length >= 2 && candTokens.size >= 2) {
+            const hits = normTokens.filter((w) => candTokens.has(w)).length;
+            const overlap = hits / Math.max(normTokens.length, candTokens.size);
+            if (overlap >= 0.72) {
+                best = Math.max(best, Math.round(overlap * 85));
+            }
+        }
+    }
+
+    if (best > 0 && tgtYear && candYear && tgtYear === candYear) {
+        best += 8;
+    }
+    return best;
+}
+
+async function fetchRawAddonStreams(baseUrl, type, streamId) {
+    const url = `${baseUrl}/stream/${encodeURIComponent(type)}/${encodeURIComponent(streamId)}.json`;
+    const res = await fetchJsonWithTimeout(url, REQUEST_TIMEOUT_MS);
+    if (!res.ok || !Array.isArray(res.data?.streams)) return [];
+    return res.data.streams;
+}
+
+/**
+ * Lấy danh sách luồng phát từ phimhd.onrender.com (hỗ trợ cả ID trực tiếp, IMDb/TMDB theo manifest idPrefixes, và tự tìm qua search catalog)
+ */
+async function fetchPhimHdStreams({
+    imdbId = "",
+    tmdbId = "",
+    addonId = "",
+    title = "",
+    originTitle = "",
+    year = null,
+    type = "movie",
+    season = 1,
+    episode = null,
+    hostUrl = ""
+} = {}) {
+    const isDirectAddonCall = Boolean(addonId);
+    if (addonId && (String(addonId).startsWith("phimhd_rophim_") || String(addonId).startsWith("rophim_"))) {
+        return rophimCatalog.fetchRoPhimStreams({
+            slug: addonId,
+            title,
+            originTitle,
+            year,
+            episode
+        }).catch(() => []);
+    }
+
+    const rophimFallbackPromise = (title || originTitle)
+        ? rophimCatalog.fetchRoPhimStreams({ title, originTitle, year, episode }).catch(() => [])
+        : Promise.resolve([]);
+
+    if (!isDirectAddonCall && isCoolingDownFromColdStart()) {
+        return rophimFallbackPromise;
+    }
+
+    const targetType = type === "series" ? "series" : "movie";
+    const cacheKey = `${targetType}|${addonId}|${imdbId}|${tmdbId}|${stripVietnameseTones(title || originTitle)}|${season}|${episode || ""}|${hostUrl ? "p" : "r"}`;
+    const cached = streamCache.get(cacheKey);
+    if (cached && (Date.now() - cached.fetchedAt) < STREAM_CACHE_TTL_MS) {
+        return cached.streams;
+    }
+
+    const manifest = await getPhimHdManifest();
+    const baseUrl = manifest?.baseUrl || getPhimHdBaseUrl();
+    const prefixes = Array.isArray(manifest?.idPrefixes) ? manifest.idPrefixes : [];
+    const allowsPrefix = (prefix) => prefixes.length === 0 || prefixes.some((p) => String(p).startsWith(prefix) || prefix.startsWith(String(p)));
+
+    const rawCollected = [];
+    let resolvedContextTitle = title || originTitle || "";
+
+    // 1. Trường hợp đã có addonId trực tiếp (từ click kết quả phimhd_...)
+    if (addonId) {
+        const cleanAddonId = decodePhimHdId(addonId);
+        let streamTargetId = cleanAddonId;
+
+        if (targetType === "series" && episode != null) {
+            const meta = await fetchPhimHdMeta("series", cleanAddonId);
+            if (meta?.rawTitle) resolvedContextTitle = meta.rawTitle;
+            if (Array.isArray(meta?.videos) && meta.videos.length > 0) {
+                const matchedEp =
+                    meta.videos.find((v) => Number(v.season) === Number(season) && Number(v.episode) === Number(episode)) ||
+                    meta.videos.find((v) => Number(v.episode) === Number(episode)) ||
+                    meta.videos[Number(episode) - 1];
+                if (matchedEp?.rawAddonVideoId) {
+                    streamTargetId = matchedEp.rawAddonVideoId;
+                }
+            }
+        }
+
+        const directList = await fetchRawAddonStreams(baseUrl, targetType, streamTargetId);
+        rawCollected.push(...directList);
+
+        if (rawCollected.length === 0) {
+            const altType = targetType === "series" ? "movie" : "series";
+            const altList = await fetchRawAddonStreams(baseUrl, altType, streamTargetId);
+            rawCollected.push(...altList);
+        }
+    } else {
+        // 2. Truy vấn trực tiếp theo IMDb ID / TMDB ID nếu manifest.idPrefixes hỗ trợ
+        const directProtocolTasks = [];
+        if (imdbId && String(imdbId).startsWith("tt") && allowsPrefix("tt")) {
+            const stremioImdbId = targetType === "series" && episode != null
+                ? `${imdbId}:${season || 1}:${episode}`
+                : imdbId;
+            directProtocolTasks.push(fetchRawAddonStreams(baseUrl, targetType, stremioImdbId));
+        }
+        if (tmdbId && allowsPrefix("tmdb")) {
+            const cleanTmdb = String(tmdbId).replace(/^tmdb:/i, "");
+            const stremioTmdbId = targetType === "series" && episode != null
+                ? `tmdb:${cleanTmdb}:${season || 1}:${episode}`
+                : `tmdb:${cleanTmdb}`;
+            directProtocolTasks.push(fetchRawAddonStreams(baseUrl, targetType, stremioTmdbId));
+        }
+
+        if (directProtocolTasks.length > 0) {
+            const directSettled = await Promise.allSettled(directProtocolTasks);
+            directSettled.forEach((r) => {
+                if (r.status === "fulfilled" && Array.isArray(r.value)) {
+                    rawCollected.push(...r.value);
+                }
+            });
+        }
+
+        // 3. Nếu addon dùng custom prefix (như ivy_) và chưa có luồng -> tìm khớp chính xác qua Search Catalog
+        if (rawCollected.length === 0 && (title || originTitle) && manifest) {
+            const queryList = [];
+            const qVi = cleanDisplayTitle(title);
+            const qOrig = cleanDisplayTitle(originTitle);
+            if (qVi && qVi.length >= 2) queryList.push(qVi);
+            if (qOrig && qOrig.length >= 2 && stripVietnameseTones(qOrig) !== stripVietnameseTones(qVi)) {
+                queryList.push(qOrig);
+            }
+
+            const searchSettled = await Promise.allSettled(
+                queryList.slice(0, 2).map((q) => fetchPhimHdCatalog({ type: targetType, search: q }))
+            );
+
+            const candidates = [];
+            const seenCand = new Set();
+            searchSettled.forEach((r) => {
+                if (r.status === "fulfilled" && Array.isArray(r.value)) {
+                    r.value.forEach((c) => {
+                        if (c && c.rawAddonId && !seenCand.has(c.rawAddonId)) {
+                            seenCand.add(c.rawAddonId);
+                            candidates.push(c);
+                        }
+                    });
+                }
+            });
+
+            const scored = candidates
+                .map((c) => ({
+                    item: c,
+                    score: scoreTitleMatch(c.rawTitle || c.name, [title, originTitle].filter(Boolean), year)
+                }))
+                .filter((x) => x.score >= 70)
+                .sort((a, b) => b.score - a.score);
+
+            const bestCandidate = scored[0]?.item;
+            if (bestCandidate) {
+                resolvedContextTitle = bestCandidate.rawTitle || bestCandidate.name || resolvedContextTitle;
+                let resolvedTargetId = bestCandidate.rawAddonId;
+                const candidateType = bestCandidate.type || targetType;
+
+                if (candidateType === "series" && episode != null) {
+                    const meta = await fetchPhimHdMeta("series", bestCandidate.rawAddonId);
+                    if (Array.isArray(meta?.videos) && meta.videos.length > 0) {
+                        const matchedEp =
+                            meta.videos.find((v) => Number(v.season) === Number(season) && Number(v.episode) === Number(episode)) ||
+                            meta.videos.find((v) => Number(v.episode) === Number(episode)) ||
+                            meta.videos[Number(episode) - 1];
+                        if (matchedEp?.rawAddonVideoId) {
+                            resolvedTargetId = matchedEp.rawAddonVideoId;
+                        }
+                    }
+                }
+
+                const foundStreams = await fetchRawAddonStreams(baseUrl, candidateType, resolvedTargetId);
+                rawCollected.push(...foundStreams);
+            }
+        }
+    }
+
+    // Chuẩn hóa, khử trùng lặp URL, ưu tiên luồng trực tiếp (.m3u8/.mp4) trước embed
+    const normalized = [];
+    const seenUrls = new Set();
+    rawCollected.forEach((st, idx) => {
+        const mapped = normalizePhimHdStream(st, {
+            hostUrl,
+            contextTitle: resolvedContextTitle,
+            index: idx
+        });
+        if (!mapped) return;
+        const dedupKey = mapped.originalUrl || mapped.url || mapped.externalUrl || "";
+        if (!dedupKey || seenUrls.has(dedupKey)) return;
+        seenUrls.add(dedupKey);
+        normalized.push(mapped);
+    });
+
+    // Hợp nhất thêm luồng RoPhim StreamVSMov trực tiếp (từ kho chuongnguyen89dn-ui/phimHD)
+    const rophimStreams = await rophimFallbackPromise;
+    if (Array.isArray(rophimStreams)) {
+        rophimStreams.forEach((st) => {
+            const dedupKey = st?.url || "";
+            if (!dedupKey || seenUrls.has(dedupKey)) return;
+            seenUrls.add(dedupKey);
+            normalized.push(st);
+        });
+    }
+
+    normalized.sort((a, b) => {
+        const score = (x) => (x.isM3u8 ? 30 : (x.isDirect ? 20 : 5)) + (x.isTm ? 5 : 0);
+        return score(b) - score(a);
+    });
+
+    if (normalized.length > 0) {
+        streamCache.set(cacheKey, { fetchedAt: Date.now(), streams: normalized });
+    }
+    return normalized;
+}
+
+module.exports = {
+    DEFAULT_PHIMHD_BASE,
+    REQUEST_TIMEOUT_MS,
+    getPhimHdBaseUrl,
+    getPhimHdManifest,
+    encodePhimHdId,
+    decodePhimHdId,
+    fetchPhimHdCatalog,
+    searchPhimHd,
+    fetchPhimHdMeta,
+    fetchPhimHdStreams,
+    normalizePhimHdStream
+};

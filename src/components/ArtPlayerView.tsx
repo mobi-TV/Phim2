@@ -1,0 +1,302 @@
+'use client';
+
+import React, { useEffect, useRef } from 'react';
+import Artplayer from 'artplayer';
+import Hls from 'hls.js';
+
+interface ArtPlayerViewProps {
+  url: string;
+  title?: string;
+  poster?: string;
+  initialTime?: number;
+  createLoader?: () => any;
+  onTimeUpdate?: (currentTime: number, duration: number, paused: boolean) => void;
+  onPlay?: () => void;
+  onSeeked?: () => void;
+  onPause?: () => void;
+  onEnded?: () => void;
+  onRateChange?: (rate: number) => void;
+  onFatalError?: () => void;
+  onVideoElement?: (video: HTMLVideoElement | null) => void;
+}
+
+export default function ArtPlayerView({
+  url,
+  title,
+  poster,
+  initialTime = 0,
+  createLoader,
+  onTimeUpdate,
+  onPlay,
+  onSeeked,
+  onPause,
+  onEnded,
+  onRateChange,
+  onFatalError,
+  onVideoElement,
+}: ArtPlayerViewProps) {
+  const containerRef = useRef<HTMLDivElement>(null);
+  const initialTimeRef = useRef<number>(initialTime);
+  const appliedForUrlRef = useRef<string>('');
+  const callbacksRef = useRef({
+    onTimeUpdate,
+    onPlay,
+    onSeeked,
+    onPause,
+    onEnded,
+    onRateChange,
+    onFatalError,
+    onVideoElement,
+    createLoader,
+  });
+
+  useEffect(() => {
+    initialTimeRef.current = initialTime;
+  }, [initialTime]);
+
+  useEffect(() => {
+    callbacksRef.current = {
+      onTimeUpdate,
+      onPlay,
+      onSeeked,
+      onPause,
+      onEnded,
+      onRateChange,
+      onFatalError,
+      onVideoElement,
+      createLoader,
+    };
+  }, [onTimeUpdate, onPlay, onSeeked, onPause, onEnded, onRateChange, onFatalError, onVideoElement, createLoader]);
+
+  useEffect(() => {
+    if (!containerRef.current || !url) return;
+
+    let hlsInstance: Hls | null = null;
+    let destroyed = false;
+
+    const container = containerRef.current;
+    container.innerHTML = '';
+
+    const art = new Artplayer({
+      container,
+      url,
+      poster: poster || '',
+      type: 'm3u8',
+      volume: 1,
+      isLive: false,
+      muted: false,
+      autoplay: true,
+      pip: true,
+      autoSize: false,
+      autoMini: false,
+      screenshot: false,
+      setting: true,
+      loop: false,
+      flip: true,
+      playbackRate: true,
+      aspectRatio: true,
+      fullscreen: true,
+      fullscreenWeb: true,
+      subtitleOffset: false,
+      miniProgressBar: true,
+      mutex: true,
+      backdrop: true,
+      playsInline: true,
+      autoPlayback: false,
+      airplay: true,
+      hotkey: true,
+      theme: '#e50914',
+      lang: 'vi',
+      moreVideoAttr: {
+        playsInline: true,
+      },
+      customType: {
+        m3u8: function playM3u8(video: HTMLVideoElement, streamUrl: string, player: Artplayer) {
+          if (destroyed) return;
+          if (Hls.isSupported()) {
+            if (hlsInstance) {
+              try {
+                hlsInstance.destroy();
+              } catch {}
+              hlsInstance = null;
+            }
+            const PngLoader = callbacksRef.current.createLoader?.();
+            const hls = new Hls({
+              ...(PngLoader ? { loader: PngLoader } : {}),
+              maxBufferLength: 12,
+              maxMaxBufferLength: 35,
+              backBufferLength: 20,
+              maxBufferSize: 45 * 1024 * 1024,
+              enableWorker: true,
+              lowLatencyMode: false,
+              startFragPrefetch: true,
+              abrEwmaDefaultEstimate: 8000000,
+              fragLoadingTimeOut: 15000,
+              manifestLoadingTimeOut: 10000,
+            });
+            hlsInstance = hls;
+            let mediaRecovery = 0;
+            let netRecovery = 0;
+
+            hls.loadSource(streamUrl);
+            hls.attachMedia(video);
+
+            hls.on(Hls.Events.MANIFEST_PARSED, (_e, data) => {
+              if (destroyed || player.isDestroy) return;
+              // Add dynamic HLS quality selector to ArtPlayer settings menu
+              if (data.levels && data.levels.length > 1) {
+                const qualityList = [
+                  {
+                    default: true,
+                    html: 'Tự động (Auto)',
+                    level: -1,
+                  },
+                  ...data.levels
+                    .map((lvl, idx) => ({
+                      html: lvl.height ? `${lvl.height}p` : `Mức ${idx + 1}`,
+                      level: idx,
+                    }))
+                    .reverse(),
+                ];
+                try {
+                  player.setting.update({
+                    name: 'hls-quality',
+                    html: 'Chất lượng',
+                    tooltip: 'Tự động',
+                    selector: qualityList,
+                    onSelect: (item: any) => {
+                      hls.currentLevel = item.level;
+                      return item.html;
+                    },
+                  });
+                } catch {}
+              }
+
+              const startAt = initialTimeRef.current;
+              if (startAt > 5 && appliedForUrlRef.current !== streamUrl) {
+                appliedForUrlRef.current = streamUrl;
+                try {
+                  video.currentTime = startAt;
+                } catch {}
+              }
+
+              video.play().catch(() => {
+                if (destroyed) return;
+                video.muted = true;
+                video.play().catch(() => {});
+              });
+            });
+
+            hls.on(Hls.Events.ERROR, (_e, data) => {
+              if (destroyed || !data.fatal) return;
+              if (data.type === Hls.ErrorTypes.MEDIA_ERROR && mediaRecovery < 2) {
+                mediaRecovery += 1;
+                hls.recoverMediaError();
+                return;
+              }
+              if (data.type === Hls.ErrorTypes.NETWORK_ERROR && netRecovery < 1) {
+                netRecovery += 1;
+                hls.startLoad();
+                return;
+              }
+              callbacksRef.current.onFatalError?.();
+            });
+          } else if (video.canPlayType('application/vnd.apple.mpegurl')) {
+            const safariUrl = streamUrl.replace(/[&?]directParts=1/g, '');
+            video.src = safariUrl;
+            video.addEventListener(
+              'loadedmetadata',
+              () => {
+                if (destroyed) return;
+                const startAt = initialTimeRef.current;
+                if (startAt > 5 && appliedForUrlRef.current !== streamUrl) {
+                  appliedForUrlRef.current = streamUrl;
+                  try {
+                    video.currentTime = startAt;
+                  } catch {}
+                }
+                video.play().catch(() => {});
+              },
+              { once: true }
+            );
+          } else {
+            callbacksRef.current.onFatalError?.();
+          }
+        },
+      },
+    });
+
+    art.on('ready', () => {
+      if (destroyed || art.isDestroy || !art.video) return;
+      callbacksRef.current.onVideoElement?.(art.video);
+      if (title) {
+        try {
+          art.notice.show = `${title}`;
+        } catch {}
+      }
+    });
+
+    art.on('video:timeupdate', () => {
+      if (destroyed || art.isDestroy || !art.video) return;
+      callbacksRef.current.onTimeUpdate?.(
+        art.video.currentTime || 0,
+        art.video.duration || 0,
+        art.video.paused
+      );
+    });
+
+    art.on('video:play', () => {
+      if (!destroyed && !art.isDestroy) callbacksRef.current.onPlay?.();
+    });
+
+    art.on('video:playing', () => {
+      if (!destroyed && !art.isDestroy) callbacksRef.current.onPlay?.();
+    });
+
+    art.on('video:waiting', () => {
+      if (!destroyed && !art.isDestroy) callbacksRef.current.onPause?.();
+    });
+
+    art.on('video:seeked', () => {
+      if (!destroyed && !art.isDestroy) callbacksRef.current.onSeeked?.();
+    });
+
+    art.on('video:pause', () => {
+      if (!destroyed && !art.isDestroy) callbacksRef.current.onPause?.();
+    });
+
+    art.on('video:ratechange', () => {
+      if (!destroyed && !art.isDestroy && art.video) {
+        callbacksRef.current.onRateChange?.(art.video.playbackRate || 1);
+      }
+    });
+
+    art.on('video:ended', () => {
+      if (!destroyed && !art.isDestroy) callbacksRef.current.onEnded?.();
+    });
+
+    return () => {
+      destroyed = true;
+      callbacksRef.current.onVideoElement?.(null);
+      if (hlsInstance) {
+        try {
+          hlsInstance.destroy();
+        } catch {}
+        hlsInstance = null;
+      }
+      try {
+        art.destroy(true);
+      } catch {}
+      try {
+        container.innerHTML = '';
+      } catch {}
+    };
+  }, [url, title, poster]);
+
+  return (
+    <div
+      ref={containerRef}
+      style={{ width: '100%', height: '100%', background: '#000' }}
+    />
+  );
+}

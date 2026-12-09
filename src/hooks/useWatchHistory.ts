@@ -27,15 +27,7 @@ function dedupeHistory(items: unknown): WatchHistoryItem[] {
 }
 
 export function useWatchHistory() {
-  const [history, setHistory] = useState<WatchHistoryItem[]>(() => {
-    if (typeof window === 'undefined') return [];
-    try {
-      const item = window.localStorage.getItem('lphim_history');
-      return item ? dedupeHistory(JSON.parse(item)) : [];
-    } catch {
-      return [];
-    }
-  });
+  const [history, setHistory] = useState<WatchHistoryItem[]>([]);
   const [isLoaded, setIsLoaded] = useState(false);
 
   useEffect(() => {

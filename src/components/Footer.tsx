@@ -84,8 +84,8 @@ export default function Footer() {
               letterSpacing: 1,
             }}
           >
-            <i className="fas fa-film" style={{ color: 'var(--red, #e50914)' }}></i>
-            <span>L<span style={{ color: 'var(--red, #e50914)' }}>PHIM</span></span>
+            <i className="fas fa-mountain" style={{ color: 'var(--red, #e50914)' }}></i>
+            <span>NÚI <span style={{ color: 'var(--red, #e50914)' }}>PHIM</span></span>
           </Link>
         </div>
 
@@ -291,10 +291,10 @@ export default function Footer() {
         {/* Text and Copyright */}
         <div style={{ fontSize: '0.8rem', lineHeight: 1.6, color: '#6e6e73' }}>
           <p style={{ margin: '0 0 6px 0' }}>
-            Xem phim online tại LPHIM với chất lượng 4K / HD, Vietsub, thuyết minh, lồng tiếng và song ngữ. Phim mới được cập nhật mỗi ngày.
+            Xem phim online tại NÚI PHIM với chất lượng 4K / HD, Vietsub, thuyết minh, lồng tiếng và song ngữ. Phim mới được cập nhật mỗi ngày.
           </p>
           <p style={{ margin: 0 }}>
-            &copy; {new Date().getFullYear()} LPHIM. Cảm ơn bạn đã đồng hành cùng cộng đồng yêu phim.
+            &copy; {new Date().getFullYear()} NÚI PHIM. Cảm ơn bạn đã đồng hành cùng cộng đồng yêu phim.
           </p>
         </div>
       </div>

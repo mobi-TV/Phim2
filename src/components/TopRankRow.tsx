@@ -1,7 +1,8 @@
 'use client';
 
-import React from 'react';
+import React, { useRef } from 'react';
 import Link from 'next/link';
+import { useRouter } from 'next/navigation';
 import { MovieItem } from '@/types/movie';
 import { getImageUrl } from '@/lib/api';
 import { useDraggableScroll } from '@/hooks/useDraggableScroll';
@@ -12,6 +13,8 @@ interface TopRankRowProps {
 }
 
 export default function TopRankRow({ title, movies }: TopRankRowProps) {
+  const router = useRouter();
+  const prefetchedSlugsRef = useRef<Set<string>>(new Set());
   const { ref: sliderRef, scroll, isGrabbing } = useDraggableScroll<HTMLDivElement>();
 
   if (!movies || movies.length === 0) return null;
@@ -53,30 +56,85 @@ export default function TopRankRow({ title, movies }: TopRankRowProps) {
             {top10.map((movie, idx) => {
               const rank = idx + 1;
               const poster = getImageUrl(movie.poster_url || movie.thumb_url);
+              const shortNamesMap: Record<string, string> = {
+                kkphim: 'KKPhim',
+                nguonc: 'NguonC',
+                vsmov: 'VSMOV',
+                phimhayvip: 'PhimHay',
+                film4k: 'Film4K',
+                ophim: 'OPhim',
+                hieugaphim: 'HieuGa',
+                phimhd: 'PhimHD',
+              };
+              const srcList = Array.isArray(movie.sources) && movie.sources.length > 0 ? movie.sources : ['kkphim'];
+              const labels = srcList.map((s) => shortNamesMap[s] || s);
+              const sourceLabel =
+                labels.length <= 2 ? labels.join(' · ') : `${labels.slice(0, 2).join(' · ')} +${labels.length - 2}`;
 
               return (
                 <Link
                   key={`${movie.slug || 'top'}-${idx}`}
-                  href={`/phim/${movie.slug}`}
+                  href={`/xem-phim/${movie.slug}`}
+                  prefetch={false}
+                  onMouseEnter={() => {
+                    if (movie.slug && !prefetchedSlugsRef.current.has(movie.slug)) {
+                      prefetchedSlugsRef.current.add(movie.slug);
+                      router.prefetch(`/xem-phim/${movie.slug}`);
+                      fetch(`/api/source?slug=${encodeURIComponent(movie.slug)}&preload=1`).catch(() => {});
+                    }
+                  }}
+                  onPointerDown={() => {
+                    if (movie.slug && !prefetchedSlugsRef.current.has(movie.slug)) {
+                      prefetchedSlugsRef.current.add(movie.slug);
+                      router.prefetch(`/xem-phim/${movie.slug}`);
+                      fetch(`/api/source?slug=${encodeURIComponent(movie.slug)}&preload=1`).catch(() => {});
+                    }
+                  }}
                   className="top10-card"
-                  style={{ textDecoration: 'none' }}
+                  style={{ textDecoration: 'none', position: 'relative' }}
                 >
                   <div className="top10-card__number">{rank}</div>
                   <img
                     className="top10-card__poster"
                     src={poster}
                     alt={movie.name}
-                    loading="lazy"
+                    loading={idx < 4 ? 'eager' : 'lazy'}
+                    decoding="async"
                     onError={(e) => {
                       const target = e.currentTarget;
                       if (movie.thumb_url && target.src !== movie.thumb_url) {
                         target.src = movie.thumb_url;
                       } else {
-                        target.src = 'https://placehold.co/300x450/141414/e50914?text=LPHIM';
+                        target.src = 'https://placehold.co/300x450/141414/e50914?text=NUI+PHIM';
                       }
                     }}
                     style={{ objectFit: 'cover', objectPosition: 'center center' }}
                   />
+                  <span
+                    title={`Nguồn phim: ${labels.join(', ')}`}
+                    style={{
+                      position: 'absolute',
+                      top: 8,
+                      right: 8,
+                      zIndex: 4,
+                      background:
+                        srcList.length >= 2
+                          ? 'rgba(16, 185, 129, 0.92)'
+                          : 'rgba(15, 15, 22, 0.88)',
+                      border: '1px solid rgba(255,255,255,0.2)',
+                      color: '#fff',
+                      padding: '2px 6px',
+                      borderRadius: '5px',
+                      fontSize: '0.6rem',
+                      fontWeight: 800,
+                      maxWidth: '72%',
+                      whiteSpace: 'nowrap',
+                      overflow: 'hidden',
+                      textOverflow: 'ellipsis',
+                    }}
+                  >
+                    {sourceLabel}
+                  </span>
                 </Link>
               );
             })}

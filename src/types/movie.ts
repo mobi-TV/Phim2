@@ -1,3 +1,13 @@
+export type MovieSourceId =
+  | 'nguonc'
+  | 'kkphim'
+  | 'ophim'
+  | 'vsmov'
+  | 'hieugaphim'
+  | 'film4k'
+  | 'phimhayvip'
+  | 'phimhd';
+
 export interface MovieItem {
   _id?: string;
   name: string;
@@ -25,6 +35,12 @@ export interface MovieItem {
   director?: string[];
   category?: { id: string; name: string; slug: string }[];
   country?: { id: string; name: string; slug: string }[];
+  sources?: MovieSourceId[];
+  sourceCount?: number;
+  rating?: number;
+  voteCount?: number;
+  heroRank?: number;
+  chartTag?: string;
 }
 
 export interface MovieServerEpisode {
@@ -45,7 +61,7 @@ export interface MovieDetailResponse {
   msg: string;
   movie: MovieItem;
   episodes: MovieServer[];
-  source?: 'nguonc' | 'kkphim' | 'ophim' | 'vsmov';
+  source?: 'nguonc' | 'kkphim' | 'ophim' | 'vsmov' | 'hieugaphim' | 'film4k' | 'phimhayvip' | 'phimhd';
 }
 
 export interface MovieListResponse {

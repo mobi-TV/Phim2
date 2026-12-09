@@ -1,0 +1,1223 @@
+/**
+ * FILM4K SOURCE ADAPTER (https://fiml4k.fun)
+ * - Public JSON catalog, search, movie/series metadata, episode list, and HLS streams (no login required)
+ * - Supports 4K / 1080p, Vietnamese Dub (Thuyết Minh multi-audio), and Vietnamese WebVTT subtitles
+ * - Includes strict allowlist path validation, playlist audio/subtitle selection rewriter,
+ *   and streaming PNG-polyglot fMP4 unwrapper so every player (hls.js, Safari, Stremio, ExoPlayer, VLC) plays natively
+ */
+
+const https = require("https");
+const { Transform } = require("stream");
+const axios = require("axios");
+
+const FIML4K_ORIGIN = "https://fiml4k.fun";
+const FIML4K_HOST = "fiml4k.fun";
+
+const USER_AGENT =
+    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
+
+const httpsAgent = new https.Agent({
+    keepAlive: true,
+    maxSockets: 16,
+    maxFreeSockets: 4,
+    family: 4
+});
+
+const http = axios.create({
+    baseURL: FIML4K_ORIGIN,
+    httpsAgent,
+    timeout: 5000,
+    headers: {
+        "User-Agent": USER_AGENT,
+        "Accept": "application/json, text/plain, */*",
+        "Referer": `${FIML4K_ORIGIN}/`,
+        "Origin": FIML4K_ORIGIN
+    }
+});
+
+// RAM TTL caches + in-flight deduplication
+const catalogCache = new Map();
+const catalogInFlight = new Map();
+const searchCache = new Map();
+const searchInFlight = new Map();
+const watchCache = new Map();
+const watchInFlight = new Map();
+const masterInfoCache = new Map();
+
+const CATALOG_TTL_MS = 12 * 60 * 1000;
+const SEARCH_TTL_MS = 5 * 60 * 1000;
+const WATCH_TTL_MS = 5 * 60 * 1000;
+const MASTER_INFO_TTL_MS = 8 * 60 * 1000;
+
+let consecutiveFailures = 0;
+let circuitOpenUntil = 0;
+
+function isCircuitOpen() {
+    if (Date.now() < circuitOpenUntil) return true;
+    if (circuitOpenUntil > 0) {
+        circuitOpenUntil = 0;
+        consecutiveFailures = 0;
+    }
+    return false;
+}
+
+function noteSuccess() {
+    consecutiveFailures = 0;
+    circuitOpenUntil = 0;
+}
+
+function noteFailure() {
+    consecutiveFailures += 1;
+    if (consecutiveFailures >= 4) {
+        circuitOpenUntil = Date.now() + 30 * 1000;
+    }
+}
+
+function getCache(map, key) {
+    const entry = map.get(key);
+    if (!entry) return null;
+    if (Date.now() > entry.exp) {
+        map.delete(key);
+        return null;
+    }
+    return entry.val;
+}
+
+function setCache(map, key, val, ttlMs, maxSize = 250) {
+    if (map.size >= maxSize) {
+        const firstKey = map.keys().next().value;
+        if (firstKey !== undefined) map.delete(firstKey);
+    }
+    map.set(key, { val, exp: Date.now() + ttlMs });
+}
+
+function removeVietnameseTones(str) {
+    return String(str || "")
+        .normalize("NFD")
+        .replace(/[\u0300-\u036f]/g, "")
+        .replace(/đ/g, "d")
+        .replace(/Đ/g, "D");
+}
+
+function normalizeTitleKey(str) {
+    return removeVietnameseTones(str)
+        .toLowerCase()
+        .replace(/['’`":.,!?()[\]{}\-–—_/\\|+&]/g, " ")
+        .replace(/\b(the|a|an|season|phan|tap|movie|film|part|vietsub|thuyet minh|long tieng|4k|uhd|1080p|hd)\b/g, " ")
+        .replace(/\s+/g, " ")
+        .trim();
+}
+
+function slugifyText(str) {
+    return removeVietnameseTones(str)
+        .toLowerCase()
+        .replace(/[^a-z0-9]+/g, "-")
+        .replace(/^-+|-+$/g, "");
+}
+
+function sanitizeSlug(raw) {
+    const clean = String(raw || "")
+        .trim()
+        .replace(/^fiml4k_/i, "")
+        .split(":")[0]
+        .toLowerCase();
+    if (!/^[a-z0-9][a-z0-9-]{0,160}$/.test(clean)) return "";
+    return clean;
+}
+
+const GENRE_SLUG_TO_FIML4K = {
+    "hanh-dong": "Phim Hành Động",
+    "phieu-luu": "Phim Phiêu Lưu",
+    "hoat-hinh": "Phim Hoạt Hình",
+    "hai-huoc": "Phim Hài",
+    "hinh-su": "Phim Hình Sự",
+    "tai-lieu": "Phim Tài Liệu",
+    "chinh-kich": "Phim Chính Kịch",
+    "tam-ly": "Phim Chính Kịch",
+    "gia-dinh": "Phim Gia Đình",
+    "gia-tuong": "Phim Giả Tượng",
+    "vien-tuong": "Phim Khoa Học Viễn Tưởng",
+    "khoa-hoc": "Phim Khoa Học Viễn Tưởng",
+    "khoa-hoc-vien-tuong": "Phim Khoa Học Viễn Tưởng",
+    "lich-su": "Phim Lịch Sử",
+    "co-trang": "Phim Lịch Sử",
+    "kinh-di": "Phim Kinh Dị",
+    "am-nhac": "Phim Nhạc",
+    "bi-an": "Phim Bí Ẩn",
+    "tinh-cam": "Phim Lãng Mạn",
+    "lang-man": "Phim Lãng Mạn",
+    "gay-can": "Phim Gây Cấn",
+    "giat-gan": "Phim Gây Cấn",
+    "chien-tranh": "Phim Chiến Tranh",
+    "mien-tay": "Phim Miền Tây",
+    "vo-thuat": "Phim Hành Động"
+};
+
+const COUNTRY_SLUG_TO_FIML4K = {
+    "han-quoc": "han-quoc",
+    "trung-quoc": "trung-quoc",
+    "nhat-ban": "nhat-ban",
+    "thai-lan": "thai-lan",
+    "viet-nam": "viet-nam",
+    "dai-loan": "dai-loan",
+    "hong-kong": "hong-kong",
+    "an-do": "an-do",
+    "anh": "vuong-quoc-anh",
+    "phap": "phap",
+    "duc": "duc",
+    "tay-ban-nha": "tay-ban-nha",
+    "au-my": "my",
+    "my": "my"
+};
+
+function isFiml4kItemAnime(item) {
+    if (!item) return false;
+    const viGenres = Array.isArray(item.genres?.vi) ? item.genres.vi : [];
+    const enGenres = Array.isArray(item.genres?.en) ? item.genres.en : [];
+    const allG = [...viGenres, ...enGenres].join(" ").toLowerCase();
+    const isAnim = /hoạt hình|animation|anime/i.test(allG);
+    if (!isAnim) return false;
+    const country = String(item.countryCode || item.countrySlug || item.country?.en || "").toLowerCase();
+    return country === "jp" || country.includes("nhat-ban") || country.includes("japan") || allG.includes("anime");
+}
+
+function hasReadableLatinTitle(str) {
+    const stripped = removeVietnameseTones(String(str || "")).trim();
+    return /[a-z0-9]{2,}/i.test(stripped);
+}
+
+function normalizeFiml4kItem(item) {
+    if (!item || !item.slug) return null;
+    const slug = sanitizeSlug(item.slug);
+    if (!slug) return null;
+
+    const isSeries = item.mediaType === "tv" || Number(item.epTotal || 0) > 1 || Number(item.epCount || 0) > 1;
+    const viTitle = String(item.title?.vi || "").trim();
+    const enTitle = String(item.title?.en || "").trim();
+    const cleanVi = hasReadableLatinTitle(viTitle) ? viTitle : "";
+    const cleanEn = hasReadableLatinTitle(enTitle) ? enTitle : "";
+    const name = cleanVi || cleanEn || "";
+    if (!name) return null;
+    const originName = cleanEn || cleanVi || "";
+    const poster = String(item.poster?.vi || item.poster?.en || item.backdrop || "").trim();
+    const background = String(item.backdrop || item.poster?.vi || item.poster?.en || "").trim();
+    const yearStr = item.year ? String(item.year) : "";
+
+    const epCount = Number(item.epCount || 0);
+    const epTotal = Number(item.epTotal || 0);
+    let episodeCurrent = "Full";
+    if (isSeries) {
+        if (epCount > 0 && epTotal > 0) {
+            episodeCurrent = epCount >= epTotal ? `Hoàn Tất (${epCount}/${epTotal})` : `Tập ${epCount}/${epTotal}`;
+        } else if (epCount > 0) {
+            episodeCurrent = `Tập ${epCount}`;
+        } else {
+            episodeCurrent = "Tập Mới";
+        }
+    }
+
+    const rawRes = String(item.maxRes || "").toUpperCase();
+    const is4k = rawRes.includes("4K") || rawRes.includes("2160") || Number(item.maxHeight || 0) >= 2000;
+    const quality = is4k ? "4K" : (rawRes || "1080p");
+
+    const hasDub = Boolean(item.viDub);
+    const hasSub = Boolean(item.viSubs);
+    const lang = hasDub && hasSub
+        ? "Thuyết Minh + Vietsub"
+        : hasDub
+        ? "Thuyết Minh"
+        : "Vietsub";
+
+    const genresVi = Array.isArray(item.genres?.vi) && item.genres.vi.length > 0
+        ? item.genres.vi
+        : (Array.isArray(item.genres?.en) ? item.genres.en : []);
+    const countryName = String(item.country?.vi || item.country?.en || "").trim();
+    const score = Number(item.score || 0);
+    const desc = String(item.overview?.vi || item.overview?.en || "").trim();
+    const animeFlag = isFiml4kItemAnime(item);
+
+    return {
+        id: `fiml4k_${slug}`,
+        slug,
+        fiml4kSlug: slug,
+        type: isSeries ? "series" : "movie",
+        name,
+        originName,
+        origin_name: originName,
+        poster,
+        background,
+        description: desc || `${originName}${yearStr ? ` • Năm: ${yearStr}` : ""} • ${quality} • ${lang} • [Film4K]`,
+        year: yearStr || undefined,
+        releaseInfo: yearStr || undefined,
+        episodeCurrent,
+        episode_current: episodeCurrent,
+        episode_total: epTotal > 0 ? String(epTotal) : (isSeries ? "" : "1"),
+        quality,
+        lang,
+        viDub: hasDub,
+        viSubs: hasSub,
+        tmdbVote: score > 0 ? score.toFixed(1) : undefined,
+        genres: genresVi,
+        country: countryName ? [countryName] : [],
+        isAnime: animeFlag,
+        posterShape: "landscape",
+        source: "Film4K",
+        sourceTag: "Film4K",
+        sourcesList: ["Film4K"],
+        sourceCount: 1,
+        updatedAt: item.updatedAt ? new Date(item.updatedAt).toISOString() : undefined
+    };
+}
+
+async function fetchJson(pathname, params = {}, timeoutMs = 4500) {
+    if (isCircuitOpen()) return null;
+    try {
+        const res = await http.get(pathname, {
+            params,
+            timeout: timeoutMs,
+            validateStatus: () => true
+        });
+        if (res.status >= 200 && res.status < 300 && res.data && typeof res.data === "object") {
+            noteSuccess();
+            return res.data;
+        }
+        if (res.status >= 500 || res.status === 429) {
+            noteFailure();
+        }
+        return null;
+    } catch {
+        noteFailure();
+        return null;
+    }
+}
+
+/**
+ * Fetch Film4K catalog with flexible category / apiPath / filter mapping across ALL app sections
+ */
+async function fetchFiml4kCatalog(opts = {}) {
+    const {
+        category = "",
+        apiPath = "",
+        page = 1,
+        limit = 24,
+        year = "",
+        country = "",
+        genre = "",
+        res = "",
+        type = "",
+        sort = "",
+        dubOnly = false,
+        timeoutMs = 4500
+    } = opts;
+
+    const safePage = Math.max(1, parseInt(page, 10) || 1);
+    const cleanCat = String(category || "").toLowerCase().replace(/^cat_/, "").replace(/_/g, "-");
+    const cleanApi = String(apiPath || "").toLowerCase();
+
+    const params = { page: safePage };
+
+    // Media type filter (also maps phim-4k -> movie since phim-4k is "Phim Lẻ TM")
+    if (type === "movie" || type === "tv") {
+        params.type = type;
+    } else if (
+        cleanCat.includes("phim-le") ||
+        cleanApi.includes("phim-le") ||
+        cleanCat.includes("chieu-rap") ||
+        cleanApi.includes("chieu-rap") ||
+        cleanCat === "phim-4k"
+    ) {
+        params.type = "movie";
+    } else if (cleanCat.includes("phim-bo") || cleanApi.includes("phim-bo")) {
+        params.type = "tv";
+    }
+
+    // 4K resolution filter ONLY when explicitly requested or inside dedicated Kho Film4K 4K view
+    if (res) {
+        params.res = res;
+    } else if (cleanCat === "fiml4k-4k") {
+        params.res = "4K";
+    }
+
+    // Genre filter across all app categories
+    if (genre) {
+        params.genre = GENRE_SLUG_TO_FIML4K[genre.toLowerCase()] || genre;
+    } else if (cleanApi.startsWith("the-loai/")) {
+        const gSlug = cleanApi.replace("the-loai/", "").split("/")[0];
+        if (GENRE_SLUG_TO_FIML4K[gSlug]) params.genre = GENRE_SLUG_TO_FIML4K[gSlug];
+    } else if (cleanCat.includes("hoat-hinh") || cleanCat.includes("anime") || cleanCat.includes("thieu-nhi")) {
+        params.genre = "Phim Hoạt Hình";
+    } else if (cleanCat.includes("vo-thuat")) {
+        params.genre = "Phim Hành Động";
+    } else if (GENRE_SLUG_TO_FIML4K[cleanCat]) {
+        params.genre = GENRE_SLUG_TO_FIML4K[cleanCat];
+    }
+
+    // Country filter across all app categories
+    if (country) {
+        params.country = COUNTRY_SLUG_TO_FIML4K[country.toLowerCase()] || country.toLowerCase();
+    } else if (cleanApi.startsWith("quoc-gia/")) {
+        const cSlug = cleanApi.replace("quoc-gia/", "").split("/")[0];
+        if (COUNTRY_SLUG_TO_FIML4K[cSlug]) params.country = COUNTRY_SLUG_TO_FIML4K[cSlug];
+    } else if (cleanCat === "han-trung") {
+        params.country = safePage % 2 === 1 ? "han-quoc" : "trung-quoc";
+    } else if (COUNTRY_SLUG_TO_FIML4K[cleanCat]) {
+        params.country = COUNTRY_SLUG_TO_FIML4K[cleanCat];
+    }
+
+    // Year filter
+    const yrMatch = String(year || "").match(/\b(19|20)\d{2}\b/) || cleanApi.match(/nam\/((?:19|20)\d{2})/);
+    if (yrMatch) {
+        params.year = yrMatch[1];
+    }
+
+    // Sort
+    if (sort) {
+        params.sort = sort;
+    } else if (cleanCat.includes("bxh") || cleanCat.includes("chieu-rap")) {
+        params.sort = "views";
+    }
+
+    const wantDubOnly = Boolean(
+        dubOnly ||
+        cleanCat === "phim-4k" ||
+        cleanCat.includes("thuyet-minh") ||
+        cleanApi.includes("thuyet-minh") ||
+        cleanCat.includes("long-tieng") ||
+        cleanApi.includes("long-tieng")
+    );
+
+    const cacheKey = `cat_v2:${JSON.stringify(params)}:dub=${wantDubOnly ? 1 : 0}`;
+    const cached = getCache(catalogCache, cacheKey);
+    if (cached) return cached;
+    if (catalogInFlight.has(cacheKey)) return catalogInFlight.get(cacheKey);
+
+    const task = (async () => {
+        try {
+            let rawItems = [];
+            let total = 0;
+            let hasMore = false;
+
+            if (wantDubOnly) {
+                const p1 = (safePage - 1) * 2 + 1;
+                const p2 = p1 + 1;
+                const [r1, r2] = await Promise.all([
+                    fetchJson("/api/home", { ...params, page: p1 }, timeoutMs),
+                    fetchJson("/api/home", { ...params, page: p2 }, timeoutMs)
+                ]);
+                const l1 = Array.isArray(r1?.list) ? r1.list : [];
+                const l2 = Array.isArray(r2?.list) ? r2.list : [];
+                rawItems = [...l1, ...l2].filter((x) => x && x.viDub === true);
+                total = Number(r1?.total || rawItems.length);
+                hasMore = Boolean(r2?.more || r1?.more);
+            } else {
+                const data = await fetchJson("/api/home", params, timeoutMs);
+                if (!data) return { items: [], total: 0, totalPages: 1, more: false };
+                rawItems = Array.isArray(data.list) ? data.list : [];
+                total = Number(data.total || rawItems.length);
+                hasMore = Boolean(data.more);
+            }
+
+            const seen = new Set();
+            const items = [];
+            for (const raw of rawItems) {
+                const norm = normalizeFiml4kItem(raw);
+                if (!norm || seen.has(norm.id)) continue;
+                seen.add(norm.id);
+                items.push(norm);
+                if (items.length >= limit) break;
+            }
+
+            const pageSize = 24;
+            const totalPages = Math.max(1, Math.ceil((total || items.length) / pageSize));
+            const out = { items, total, totalPages, more: hasMore };
+            if (items.length > 0) setCache(catalogCache, cacheKey, out, CATALOG_TTL_MS);
+            return out;
+        } finally {
+            catalogInFlight.delete(cacheKey);
+        }
+    })();
+
+    catalogInFlight.set(cacheKey, task);
+    return task;
+}
+
+/**
+ * Search Film4K using /api/home?q=... (returns full metadata including maxRes & viDub)
+ */
+async function searchFiml4k(keyword, limit = 20, page = 1, timeoutMs = 4000) {
+    const cleanKw = String(keyword || "").trim();
+    if (!cleanKw || cleanKw.length < 2) return [];
+    const safePage = Math.max(1, parseInt(page, 10) || 1);
+    const cacheKey = `q:${cleanKw.toLowerCase()}:p${safePage}`;
+    const cached = getCache(searchCache, cacheKey);
+    if (cached) return cached.slice(0, limit);
+    if (searchInFlight.has(cacheKey)) {
+        const res = await searchInFlight.get(cacheKey);
+        return res.slice(0, limit);
+    }
+
+    const task = (async () => {
+        try {
+            const data = await fetchJson("/api/home", { q: cleanKw, page: safePage }, timeoutMs);
+            let list = Array.isArray(data?.list) ? data.list : [];
+
+            // Fallback: retry without Vietnamese diacritics if original query returned 0 results
+            if (list.length === 0) {
+                const noTone = removeVietnameseTones(cleanKw).trim();
+                if (noTone && noTone.toLowerCase() !== cleanKw.toLowerCase()) {
+                    const data2 = await fetchJson("/api/home", { q: noTone, page: safePage }, timeoutMs);
+                    list = Array.isArray(data2?.list) ? data2.list : [];
+                }
+            }
+
+            const items = list.map(normalizeFiml4kItem).filter(Boolean);
+            if (items.length > 0) setCache(searchCache, cacheKey, items, SEARCH_TTL_MS);
+            return items;
+        } finally {
+            searchInFlight.delete(cacheKey);
+        }
+    })();
+
+    searchInFlight.set(cacheKey, task);
+    const res = await task;
+    return res.slice(0, limit);
+}
+
+/**
+ * Fetch /api/watch/:slug (contains full movie details, sources, and episodes with per-episode HLS URLs)
+ */
+async function fetchWatchData(slugOrId, { forceRefresh = false, timeoutMs = 4800 } = {}) {
+    const slug = sanitizeSlug(slugOrId);
+    if (!slug) return null;
+
+    if (!forceRefresh) {
+        const cached = getCache(watchCache, slug);
+        if (cached) return cached;
+        if (watchInFlight.has(slug)) return watchInFlight.get(slug);
+    }
+
+    const task = (async () => {
+        try {
+            const data = await fetchJson(`/api/watch/${encodeURIComponent(slug)}`, {}, timeoutMs);
+            if (!data || !data.movie) return null;
+            setCache(watchCache, slug, data, WATCH_TTL_MS, 200);
+            return data;
+        } finally {
+            watchInFlight.delete(slug);
+        }
+    })();
+
+    watchInFlight.set(slug, task);
+    return task;
+}
+
+/**
+ * Fetch Stremio/Web Meta object for `fiml4k_<slug>`
+ */
+async function fetchFiml4kMeta(idOrSlug) {
+    const slug = sanitizeSlug(idOrSlug);
+    if (!slug) return null;
+
+    const watch = await fetchWatchData(slug);
+    if (!watch || !watch.movie) return null;
+
+    const m = watch.movie;
+    const norm = normalizeFiml4kItem(m);
+    if (!norm) return null;
+
+    const episodes = Array.isArray(watch.episodes) ? [...watch.episodes] : [];
+    const isSeries = norm.type === "series" || episodes.length > 0;
+
+    const metaObj = {
+        id: `fiml4k_${slug}`,
+        type: isSeries ? "series" : "movie",
+        name: norm.name,
+        originName: norm.originName,
+        poster: norm.poster,
+        background: norm.background,
+        description: String(m.overview?.vi || m.overview?.en || norm.description || "").trim(),
+        releaseInfo: norm.year || "",
+        genres: norm.genres.length > 0 ? norm.genres : ["Phim"],
+        country: norm.country,
+        tmdbVote: norm.tmdbVote,
+        quality: norm.quality,
+        lang: norm.lang,
+        episodeCurrent: norm.episodeCurrent,
+        source: "Film4K",
+        sourceTag: "Film4K",
+        fiml4kSlug: slug
+    };
+
+    if (isSeries && episodes.length > 0) {
+        episodes.sort((a, b) => {
+            const sDiff = (Number(a.season) || 1) - (Number(b.season) || 1);
+            if (sDiff !== 0) return sDiff;
+            return (Number(a.episode) || 0) - (Number(b.episode) || 0);
+        });
+        metaObj.videos = episodes.map((ep, idx) => {
+            const s = Number(ep.season) || 1;
+            const e = Number(ep.episode) || (idx + 1);
+            const epTitle = ep.title ? `Tập ${e}: ${ep.title}` : `Tập ${e}`;
+            return {
+                id: `fiml4k_${slug}:${s}:${e}`,
+                title: epTitle,
+                season: s,
+                episode: e,
+                overview: ep.overview || "",
+                thumbnail: ep.still || norm.background || "",
+                released: ep.airDate ? new Date(ep.airDate).toISOString() : new Date(Number(m.year) || 2025, 0, 1).toISOString()
+            };
+        });
+    } else {
+        metaObj.behaviorHints = { defaultVideoId: `fiml4k_${slug}` };
+    }
+
+    return metaObj;
+}
+
+/**
+ * Inspect master.m3u8 once to extract exact audio tracks (Vietnamese dub vs Original),
+ * video resolution, and direct Vietnamese `.vtt` subtitle URLs
+ */
+async function inspectMasterPlaylist(masterPath, cacheKey, timeoutMs = 3200) {
+    const cached = getCache(masterInfoCache, cacheKey);
+    if (cached) return cached;
+
+    const validPath = validateFiml4kPath(masterPath);
+    if (!validPath) return null;
+
+    try {
+        const res = await http.get(validPath, {
+            responseType: "text",
+            timeout: timeoutMs,
+            validateStatus: () => true
+        });
+        if (res.status !== 200 || typeof res.data !== "string" || !res.data.includes("#EXTM3U")) {
+            return null;
+        }
+        const text = res.data;
+        const lines = text.replace(/\r\n/g, "\n").split("\n");
+
+        let hasVieAudio = false;
+        let hasOrigAudio = false;
+        let maxHeight = 0;
+        let videoCodec = "";
+        const subtitlePlaylists = [];
+
+        for (const rawLine of lines) {
+            const line = rawLine.trim();
+            if (line.startsWith("#EXT-X-MEDIA:") && line.includes("TYPE=AUDIO")) {
+                const langMatch = line.match(/LANGUAGE="([^"]+)"/i);
+                const nameMatch = line.match(/NAME="([^"]+)"/i);
+                const lang = (langMatch?.[1] || "").toLowerCase();
+                const name = (nameMatch?.[1] || "").toLowerCase();
+                if (lang === "vie" || lang === "vi" || /\b(vie|viet|thuyet minh|long tieng)\b/i.test(name)) {
+                    hasVieAudio = true;
+                } else {
+                    hasOrigAudio = true;
+                }
+            } else if (line.startsWith("#EXT-X-MEDIA:") && line.includes("TYPE=SUBTITLES")) {
+                const langMatch = line.match(/LANGUAGE="([^"]+)"/i);
+                const nameMatch = line.match(/NAME="([^"]+)"/i);
+                const uriMatch = line.match(/URI="([^"]+)"/i);
+                if (uriMatch?.[1]) {
+                    subtitlePlaylists.push({
+                        lang: (langMatch?.[1] || "vie").toLowerCase(),
+                        name: nameMatch?.[1] || "Subtitle",
+                        uri: uriMatch[1]
+                    });
+                }
+            } else if (line.startsWith("#EXT-X-STREAM-INF:")) {
+                const resMatch = line.match(/RESOLUTION=(\d+)x(\d+)/i);
+                if (resMatch) {
+                    const h = parseInt(resMatch[2], 10);
+                    if (h > maxHeight) maxHeight = h;
+                }
+                const codecMatch = line.match(/CODECS="([^"]+)"/i);
+                if (codecMatch && !videoCodec) videoCodec = codecMatch[1];
+            }
+        }
+
+        // Resolve Vietnamese (and English) .vtt subtitle paths from s*.m3u8 playlists (parallel, fast)
+        const vttTracks = [];
+        const pickedSubs = subtitlePlaylists
+            .sort((a, b) => {
+                const aVie = a.lang === "vie" || a.lang === "vi" || /vi[eệ]t/i.test(a.name) ? 1 : 0;
+                const bVie = b.lang === "vie" || b.lang === "vi" || /vi[eệ]t/i.test(b.name) ? 1 : 0;
+                return bVie - aVie;
+            })
+            .slice(0, 2);
+
+        const subSettled = await Promise.allSettled(
+            pickedSubs.map(async (sub) => {
+                const subPath = validateFiml4kPath(sub.uri);
+                if (!subPath) return null;
+                const sr = await http.get(subPath, { responseType: "text", timeout: 2200, validateStatus: () => true });
+                if (sr.status !== 200 || typeof sr.data !== "string") return null;
+                const vttLine = sr.data
+                    .replace(/\r\n/g, "\n")
+                    .split("\n")
+                    .map((l) => l.trim())
+                    .find((l) => l && !l.startsWith("#") && /\.vtt(\?|$)/i.test(l));
+                const validVtt = validateFiml4kPath(vttLine);
+                if (!validVtt) return null;
+                return {
+                    lang: sub.lang === "vi" ? "vie" : (sub.lang || "vie"),
+                    name: sub.name,
+                    vttPath: validVtt
+                };
+            })
+        );
+        for (const r of subSettled) {
+            if (r.status === "fulfilled" && r.value) vttTracks.push(r.value);
+        }
+
+        const info = {
+            hasVieAudio,
+            hasOrigAudio,
+            maxHeight,
+            videoCodec,
+            vttTracks
+        };
+        setCache(masterInfoCache, cacheKey, info, MASTER_INFO_TTL_MS, 250);
+        return info;
+    } catch {
+        return null;
+    }
+}
+
+function pickEpisodeEntry(episodes, seasonNum, episodeNum) {
+    if (!Array.isArray(episodes) || episodes.length === 0) return null;
+    const s = Math.max(1, parseInt(seasonNum, 10) || 1);
+    const e = parseInt(episodeNum, 10);
+
+    if (Number.isFinite(e) && e > 0) {
+        const exact = episodes.find((ep) => (Number(ep.season) || 1) === s && Number(ep.episode) === e);
+        if (exact) return exact;
+        const byEpOnly = episodes.find((ep) => Number(ep.episode) === e);
+        if (byEpOnly) return byEpOnly;
+        return null;
+    }
+
+    const sorted = [...episodes].sort((a, b) => {
+        const sd = (Number(a.season) || 1) - (Number(b.season) || 1);
+        return sd !== 0 ? sd : (Number(a.episode) || 0) - (Number(b.episode) || 0);
+    });
+    return sorted[0] || null;
+}
+
+function extractHlsSourcePath(sourcesArr, fallbackHlsUrl = "") {
+    if (Array.isArray(sourcesArr)) {
+        for (const s of sourcesArr) {
+            const u = s?.url || s?.hls || s?.src || "";
+            if (typeof u === "string" && u.includes("/api/hls/") && u.includes(".m3u8")) {
+                return validateFiml4kPath(u);
+            }
+        }
+    }
+    if (fallbackHlsUrl && typeof fallbackHlsUrl === "string") {
+        return validateFiml4kPath(fallbackHlsUrl);
+    }
+    return "";
+}
+
+/**
+ * Resolve fresh signed master.m3u8 path for on-demand playback via /api/fiml4k/hls?slug=...
+ */
+async function resolveFreshWatchSource({ slug, season = 1, episode = null, forceRefresh = false, timeoutMs = 5000 } = {}) {
+    const cleanSlug = sanitizeSlug(slug);
+    if (!cleanSlug) return "";
+
+    const watch = await fetchWatchData(cleanSlug, { forceRefresh: Boolean(forceRefresh), timeoutMs });
+    if (!watch || !watch.movie) return "";
+
+    const isSeries = watch.movie.mediaType === "tv" || (Array.isArray(watch.episodes) && watch.episodes.length > 0);
+    if (isSeries && Array.isArray(watch.episodes) && watch.episodes.length > 0) {
+        const ep = pickEpisodeEntry(watch.episodes, season, episode);
+        if (!ep) return "";
+        return extractHlsSourcePath(ep.sources);
+    }
+    return extractHlsSourcePath(watch.sources, watch.movie.hlsUrl);
+}
+
+function isStrictMatch(targetTitle, targetOrigin, targetYear, cand) {
+    if (!cand) return false;
+    const tYr = parseInt(String(targetYear || "").slice(0, 4), 10);
+    const cYr = parseInt(String(cand.year || "").slice(0, 4), 10);
+    if (tYr >= 1950 && cYr >= 1950 && Math.abs(tYr - cYr) > 1) return false;
+
+    const targets = [normalizeTitleKey(targetTitle), normalizeTitleKey(targetOrigin)].filter((x) => x.length >= 2);
+    const cands = [normalizeTitleKey(cand.name), normalizeTitleKey(cand.originName)].filter((x) => x.length >= 2);
+    if (targets.length === 0 || cands.length === 0) return false;
+
+    for (const t of targets) {
+        for (const c of cands) {
+            if (t === c) return true;
+            if (t.length >= 6 && c.length >= 6 && (t.includes(c) || c.includes(t))) {
+                const ratio = Math.min(t.length, c.length) / Math.max(t.length, c.length);
+                if (ratio >= 0.72) return true;
+            }
+        }
+    }
+    return false;
+}
+
+/**
+ * Fetch playable Film4K streams by direct slug OR cross-source title/originTitle/year matching
+ */
+async function fetchFiml4kStreams({
+    slug = "",
+    title = "",
+    originTitle = "",
+    year = "",
+    type = "",
+    season = 1,
+    episode = null,
+    hostUrl = "",
+    timeoutMs = 5000
+} = {}) {
+    if (isCircuitOpen()) return [];
+
+    let resolvedSlug = sanitizeSlug(slug);
+    let watch = null;
+
+    // 1. Direct slug lookup if provided (e.g. fiml4k_avatar or exact English slug)
+    if (resolvedSlug) {
+        watch = await fetchWatchData(resolvedSlug, { timeoutMs });
+        // Verify year compatibility if we were given a cross-source slug + year
+        if (watch?.movie && year) {
+            const tYr = parseInt(String(year).slice(0, 4), 10);
+            const cYr = parseInt(String(watch.movie.year || "").slice(0, 4), 10);
+            if (tYr >= 1950 && cYr >= 1950 && Math.abs(tYr - cYr) > 1) {
+                watch = null;
+                resolvedSlug = "";
+            }
+        }
+    }
+
+    // 2. Fallback: try English slugified originTitle directly (super fast for Film4K since slugs are TMDB English slugs!)
+    if (!watch && originTitle) {
+        const enSlug = sanitizeSlug(slugifyText(originTitle));
+        if (enSlug && enSlug !== resolvedSlug) {
+            const w2 = await fetchWatchData(enSlug, { timeoutMs: Math.min(3500, timeoutMs) });
+            if (w2?.movie) {
+                const norm2 = normalizeFiml4kItem(w2.movie);
+                if (norm2 && isStrictMatch(title, originTitle, year, norm2)) {
+                    watch = w2;
+                    resolvedSlug = enSlug;
+                }
+            }
+        }
+    }
+
+    // 3. Fallback: search Film4K by originTitle / title
+    if (!watch && (originTitle || title)) {
+        const queries = [originTitle, title]
+            .map((q) => String(q || "").trim())
+            .filter((q) => q.length >= 2);
+        const uniqueQueries = [...new Set(queries)];
+
+        for (const q of uniqueQueries) {
+            const results = await searchFiml4k(q, 8, 1, Math.min(3500, timeoutMs));
+            const matched = results.find((item) => {
+                if (type === "series" && item.type !== "series" && episode) return false;
+                return isStrictMatch(title, originTitle, year, item);
+            });
+            if (matched?.slug) {
+                watch = await fetchWatchData(matched.slug, { timeoutMs });
+                if (watch?.movie) {
+                    resolvedSlug = matched.slug;
+                    break;
+                }
+            }
+        }
+    }
+
+    if (!watch || !watch.movie || !resolvedSlug) return [];
+
+    const m = watch.movie;
+    const isSeries = m.mediaType === "tv" || (Array.isArray(watch.episodes) && watch.episodes.length > 0);
+    let masterPath = "";
+    let epLabel = "Full";
+
+    if (isSeries) {
+        const ep = pickEpisodeEntry(watch.episodes, season, episode);
+        if (!ep) return [];
+        masterPath = extractHlsSourcePath(ep.sources);
+        epLabel = `S${String(ep.season || 1).padStart(2, "0")}E${String(ep.episode || 1).padStart(2, "0")}`;
+    } else {
+        masterPath = extractHlsSourcePath(watch.sources, m.hlsUrl);
+    }
+
+    if (!masterPath) return [];
+
+    const sNum = Math.max(1, parseInt(season, 10) || 1);
+    const eNum = parseInt(episode, 10) || 0;
+    const masterInfo = await inspectMasterPlaylist(
+        masterPath,
+        `${resolvedSlug}:${isSeries ? `${sNum}:${eNum}` : "movie"}`,
+        3000
+    );
+
+    const maxH = masterInfo?.maxHeight || Number(m.maxHeight || 0);
+    const is4k = maxH >= 2000 || /4k|2160/i.test(String(m.maxRes || ""));
+    const qualLabel = is4k ? "4K" : (maxH >= 1000 ? "1080p" : (m.maxRes || "1080p"));
+    const codecNote = /hev1|hvc1/i.test(masterInfo?.videoCodec || "") ? "HEVC" : "H.264";
+
+    const hasDub = Boolean(masterInfo?.hasVieAudio || m.viDub);
+    const hasSub = Boolean((masterInfo?.vttTracks?.length || 0) > 0 || m.viSubs);
+
+    const baseHost = hostUrl ? String(hostUrl).replace(/\/+$/, "") : "";
+    const buildProxyUrl = (audioMode) => {
+        const qs = new URLSearchParams({
+            slug: resolvedSlug,
+            audio: audioMode
+        });
+        if (isSeries) {
+            qs.set("s", String(sNum));
+            if (eNum > 0) qs.set("e", String(eNum));
+        }
+        return `${baseHost}/api/fiml4k/hls.m3u8?${qs.toString()}`;
+    };
+
+    const subtitles = (masterInfo?.vttTracks || []).map((tr, i) => ({
+        id: `fiml4k-sub-${resolvedSlug}-${i}`,
+        url: `${baseHost}/api/fiml4k/sub?path=${encodeURIComponent(tr.vttPath)}`,
+        lang: tr.lang || "vie",
+        label: tr.lang === "vie" ? "Tiếng Việt (Film4K)" : (tr.name || tr.lang)
+    }));
+
+    const movieName = String(m.title?.vi || m.title?.en || resolvedSlug).trim();
+    const streams = [];
+
+    if (hasDub) {
+        streams.push({
+            name: `🔊 [Film4K • ${qualLabel}] Thuyết Minh`,
+            title: `🎬 ${movieName} (${epLabel})\n🔊 Thuyết Minh Tiếng Việt • ${qualLabel} ${codecNote} • HLS Siêu Mượt [Film4K]`,
+            url: buildProxyUrl("vie"),
+            type: "hls",
+            sourceProvider: "Film4K",
+            sourceGroup: 1,
+            isVietnamese: true,
+            isTm: true,
+            isVietsub: false,
+            audioLabel: "Thuyết Minh",
+            qualityLabel: qualLabel,
+            subtitles,
+            behaviorHints: {
+                bingeGroup: `fiml4k-tm-${resolvedSlug}`
+            }
+        });
+    }
+
+    if (hasSub || !hasDub || masterInfo?.hasOrigAudio !== false) {
+        streams.push({
+            name: `🇻🇳 [Film4K • ${qualLabel}] Vietsub`,
+            title: `🎬 ${movieName} (${epLabel})\n🇻🇳 Phụ Đề Vietsub • ${qualLabel} ${codecNote} • HLS Siêu Mượt [Film4K]`,
+            url: buildProxyUrl("orig"),
+            type: "hls",
+            sourceProvider: "Film4K",
+            sourceGroup: 1,
+            isVietnamese: true,
+            isTm: false,
+            isVietsub: true,
+            audioLabel: "Vietsub",
+            qualityLabel: qualLabel,
+            subtitles,
+            behaviorHints: {
+                bingeGroup: `fiml4k-sub-${resolvedSlug}`
+            }
+        });
+    }
+
+    return streams;
+}
+
+/**
+ * STRICT SSRF-SAFE PATH VALIDATOR
+ * Only permits relative paths on https://fiml4k.fun under /api/hls/, /api/parts/, or /api/subs/
+ */
+function validateFiml4kPath(rawInput) {
+    if (!rawInput || typeof rawInput !== "string") return "";
+    let s = rawInput.trim();
+    if (!s || s.length > 1024 || /[\r\n\0\\]/.test(s)) return "";
+
+    if (s.startsWith("http://") || s.startsWith("https://")) {
+        try {
+            const parsed = new URL(s);
+            if (parsed.protocol !== "https:" || parsed.hostname.toLowerCase() !== FIML4K_HOST) {
+                return "";
+            }
+            s = parsed.pathname + parsed.search;
+        } catch {
+            return "";
+        }
+    }
+
+    if (!s.startsWith("/")) return "";
+    // Reject protocol-relative // or traversal /..
+    if (s.startsWith("//") || s.includes("..") || s.includes("@")) return "";
+
+    try {
+        const check = new URL(s, FIML4K_ORIGIN);
+        if (check.hostname.toLowerCase() !== FIML4K_HOST) return "";
+        const p = check.pathname;
+        if (!p.startsWith("/api/hls/") && !p.startsWith("/api/parts/") && !p.startsWith("/api/subs/")) {
+            return "";
+        }
+        return check.pathname + check.search;
+    } catch {
+        return "";
+    }
+}
+
+/**
+ * Rewrite master.m3u8:
+ * - Rewrites all URIs to local /api/fiml4k/hls proxy
+ * - Sets DEFAULT=YES,AUTOSELECT=YES on preferred audio track (Vietnamese Dub vs Original)
+ * - Keeps Stereo AAC (GROUP-ID="aud") variants ahead of AC-3/EC-3 so web browsers decode audio cleanly
+ */
+function rewriteMasterPlaylist(content, { hostUrl = "", preferAudio = "orig", tokenSuffix = "", directParts = false } = {}) {
+    const base = directParts ? "" : String(hostUrl || "").replace(/\/+$/, "");
+    const extraSuffix = `${directParts ? "&directParts=1" : ""}${tokenSuffix || ""}`;
+    const lines = String(content || "").replace(/\r\n/g, "\n").split("\n");
+
+    const audioLines = [];
+    const subLines = [];
+    const headerLines = [];
+    const variantPairs = [];
+
+    for (let i = 0; i < lines.length; i++) {
+        const trimmed = lines[i].trim();
+        if (!trimmed) continue;
+        if (trimmed.startsWith("#EXT-X-MEDIA:") && trimmed.includes("TYPE=AUDIO")) {
+            audioLines.push(trimmed);
+        } else if (trimmed.startsWith("#EXT-X-MEDIA:") && trimmed.includes("TYPE=SUBTITLES")) {
+            subLines.push(trimmed);
+        } else if (trimmed.startsWith("#EXT-X-STREAM-INF:")) {
+            const nextUri = (lines[i + 1] || "").trim();
+            if (nextUri && !nextUri.startsWith("#")) {
+                variantPairs.push({ inf: trimmed, uri: nextUri });
+                i += 1;
+            }
+        } else if (trimmed.startsWith("#")) {
+            if (!trimmed.startsWith("# f4k ")) headerLines.push(trimmed);
+        }
+    }
+
+    const proxyPathUrl = (rawUri) => {
+        const valid = validateFiml4kPath(rawUri);
+        if (!valid) return rawUri;
+        return `${base}/api/fiml4k/hls?path=${encodeURIComponent(valid)}${extraSuffix}`;
+    };
+
+    const setAttr = (line, attr, value) => {
+        const re = new RegExp(`\\b${attr}=(YES|NO)`, "i");
+        if (re.test(line)) return line.replace(re, `${attr}=${value}`);
+        return `${line},${attr}=${value}`;
+    };
+
+    const isVieTrack = (line) => {
+        const lang = (line.match(/LANGUAGE="([^"]+)"/i)?.[1] || "").toLowerCase();
+        const name = (line.match(/NAME="([^"]+)"/i)?.[1] || "").toLowerCase();
+        return lang === "vie" || lang === "vi" || /\b(vie|viet|thuyet minh|long tieng)\b/i.test(name);
+    };
+
+    // Group audio lines by GROUP-ID so each group has exactly one DEFAULT=YES matching preferAudio
+    const groups = new Map();
+    for (const al of audioLines) {
+        const gid = al.match(/GROUP-ID="([^"]+)"/i)?.[1] || "aud";
+        if (!groups.has(gid)) groups.set(gid, []);
+        groups.get(gid).push(al);
+    }
+
+    const rewrittenAudio = [];
+    for (const [, grpLines] of groups.entries()) {
+        let chosenIdx = -1;
+        if (preferAudio === "vie") {
+            chosenIdx = grpLines.findIndex(isVieTrack);
+        } else {
+            chosenIdx = grpLines.findIndex((l) => !isVieTrack(l));
+        }
+        if (chosenIdx < 0) chosenIdx = 0;
+
+        grpLines.forEach((al, idx) => {
+            let out = setAttr(al, "DEFAULT", idx === chosenIdx ? "YES" : "NO");
+            out = setAttr(out, "AUTOSELECT", idx === chosenIdx ? "YES" : "NO");
+            out = out.replace(/URI="([^"]+)"/, (_, u) => `URI="${proxyPathUrl(u)}"`);
+            rewrittenAudio.push(out);
+        });
+    }
+
+    // Subtitles: enable Vietnamese default only for Vietsub mode (audio=orig)
+    let chosenSubIdx = -1;
+    if (preferAudio !== "vie") {
+        chosenSubIdx = subLines.findIndex(isVieTrack);
+    }
+    const rewrittenSubs = subLines.map((sl, idx) => {
+        let out = setAttr(sl, "DEFAULT", idx === chosenSubIdx ? "YES" : "NO");
+        out = setAttr(out, "AUTOSELECT", idx === chosenSubIdx ? "YES" : "NO");
+        out = out.replace(/URI="([^"]+)"/, (_, u) => `URI="${proxyPathUrl(u)}"`);
+        return out;
+    });
+
+    // Sort Stereo AAC variants (AUDIO="aud" / mp4a) BEFORE AC-3/EC-3 so web players always decode sound cleanly
+    const sortedVariants = [...variantPairs].sort((a, b) => {
+        const aStereo = /AUDIO="aud"/i.test(a.inf) || /mp4a/i.test(a.inf) ? 1 : 0;
+        const bStereo = /AUDIO="aud"/i.test(b.inf) || /mp4a/i.test(b.inf) ? 1 : 0;
+        return bStereo - aStereo;
+    });
+
+    // Keep Stereo AAC variants; only keep AC-3 variants if no Stereo AAC exists (prevents silent video in Chrome MSE)
+    const stereoOnly = sortedVariants.filter((v) => /AUDIO="aud"/i.test(v.inf) || /mp4a/i.test(v.inf));
+    const finalVariants = stereoOnly.length > 0 ? stereoOnly : sortedVariants;
+
+    const outLines = [
+        ...(headerLines.length > 0 ? headerLines : ["#EXTM3U", "#EXT-X-VERSION:7"]),
+        ...rewrittenAudio.filter((l) => {
+            if (stereoOnly.length > 0 && /GROUP-ID="aud-(?:ac3|ec3)"/i.test(l)) return false;
+            return true;
+        }),
+        ...rewrittenSubs
+    ];
+
+    for (const v of finalVariants) {
+        outLines.push(v.inf);
+        outLines.push(proxyPathUrl(v.uri));
+    }
+
+    return outLines.join("\n") + "\n";
+}
+
+/**
+ * Rewrite media playlist (v.m3u8, a*.m3u8, s*.m3u8) so init maps, segments, and VTTs go through our allowlisted proxy
+ */
+function rewriteMediaPlaylist(content, { hostUrl = "", tokenSuffix = "", directParts = false } = {}) {
+    const base = directParts ? "" : String(hostUrl || "").replace(/\/+$/, "");
+    const lines = String(content || "").replace(/\r\n/g, "\n").split("\n");
+    const out = [];
+
+    const rewriteUri = (rawUri) => {
+        const valid = validateFiml4kPath(rawUri);
+        if (!valid) return null;
+        if (valid.startsWith("/api/subs/")) {
+            return `${base}/api/fiml4k/sub?path=${encodeURIComponent(valid)}${tokenSuffix}`;
+        }
+        // ⚡ Direct Cloudflare CDN mode for browser hls.js custom loader:
+        // /api/parts/*.png allows CORS * directly and segments are 6-32MB (exceeding Vercel's 4.5MB proxy limit).
+        // Browser unwraps the 67-byte PNG prefix in-memory with zero server proxy bottleneck.
+        if (directParts && valid.startsWith("/api/parts/")) {
+            return `${FIML4K_ORIGIN}${valid}`;
+        }
+        return `${base}/api/fiml4k/hls?path=${encodeURIComponent(valid)}${tokenSuffix}`;
+    };
+
+    for (const rawLine of lines) {
+        const trimmed = rawLine.trim();
+        if (!trimmed) continue;
+        if (trimmed.startsWith("# f4k ")) continue;
+
+        if (trimmed.startsWith("#")) {
+            if (trimmed.includes('URI="')) {
+                out.push(
+                    trimmed.replace(/URI="([^"]+)"/, (match, rawUri) => {
+                        const nextUrl = rewriteUri(rawUri);
+                        if (!nextUrl) return match;
+                        return `URI="${nextUrl}"`;
+                    })
+                );
+            } else {
+                out.push(trimmed);
+            }
+        } else {
+            const nextUrl = rewriteUri(trimmed);
+            out.push(nextUrl || trimmed);
+        }
+    }
+
+    return out.join("\n") + "\n";
+}
+
+const PNG_SIG = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
+
+function findPngEndOffset(buf) {
+    if (!buf || buf.length < 8) return -1; // need more bytes
+    for (let i = 0; i < 8; i++) {
+        if (buf[i] !== PNG_SIG[i]) return 0; // not PNG -> pass through untouched
+    }
+    let off = 8;
+    while (off + 12 <= buf.length) {
+        const len = buf.readUInt32BE(off);
+        const next = off + 12 + len;
+        if (next > buf.length) return -1; // need more bytes
+        if (buf[off + 4] === 73 && buf[off + 5] === 69 && buf[off + 6] === 78 && buf[off + 7] === 68) {
+            return next; // strip [0..next) -> fMP4 starts immediately at `next`
+        }
+        off = next;
+        if (off > 16384) return 0; // safety guard: abnormally huge PNG header, pass through
+    }
+    return -1;
+}
+
+/**
+ * Streaming zero-copy Transform that strips the tiny PNG polyglot prefix (~67 bytes)
+ * before IEND on Film4K `/api/parts/*.png` fMP4 segments.
+ */
+function createPngUnwrapTransform() {
+    let resolved = false;
+    let pending = [];
+    let pendingLen = 0;
+
+    return new Transform({
+        transform(chunk, _enc, cb) {
+            if (resolved) {
+                this.push(chunk);
+                return cb();
+            }
+            const bufChunk = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+            pending.push(bufChunk);
+            pendingLen += bufChunk.length;
+
+            const merged = pending.length === 1 ? pending[0] : Buffer.concat(pending, pendingLen);
+            const endOff = findPngEndOffset(merged);
+            if (endOff === -1 && pendingLen < 16384) {
+                return cb();
+            }
+
+            resolved = true;
+            pending = [];
+            pendingLen = 0;
+
+            const stripped = endOff > 0 ? merged.subarray(endOff) : merged;
+            if (stripped.length > 0) this.push(stripped);
+            return cb();
+        },
+        flush(cb) {
+            if (!resolved && pendingLen > 0) {
+                const merged = pending.length === 1 ? pending[0] : Buffer.concat(pending, pendingLen);
+                const endOff = findPngEndOffset(merged);
+                const stripped = endOff > 0 ? merged.subarray(endOff) : merged;
+                if (stripped.length > 0) this.push(stripped);
+            }
+            pending = [];
+            pendingLen = 0;
+            cb();
+        }
+    });
+}
+
+module.exports = {
+    FIML4K_ORIGIN,
+    httpsAgent,
+    USER_AGENT,
+    fetchFiml4kCatalog,
+    searchFiml4k,
+    fetchFiml4kMeta,
+    fetchFiml4kStreams,
+    resolveFreshWatchSource,
+    validateFiml4kPath,
+    rewriteMasterPlaylist,
+    rewriteMediaPlaylist,
+    createPngUnwrapTransform,
+    sanitizeSlug
+};

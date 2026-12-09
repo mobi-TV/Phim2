@@ -1,0 +1,122 @@
+{
+  "entities": {
+    "UserProfile": {
+      "title": "UserProfile",
+      "description": "Private user account profile created upon Google or Firebase authentication.",
+      "type": "object",
+      "properties": {
+        "uid": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$",
+          "description": "Firebase Auth UID matching document ID."
+        },
+        "email": {
+          "type": "string",
+          "format": "email",
+          "maxLength": 254,
+          "description": "Authenticated user email address."
+        },
+        "displayName": {
+          "type": "string",
+          "maxLength": 100,
+          "description": "User display name shown in the navigation bar."
+        },
+        "photoURL": {
+          "type": "string",
+          "maxLength": 500,
+          "description": "Optional profile avatar URL."
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp when account profile was first created."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp of the last profile update."
+        }
+      },
+      "required": ["uid", "email", "displayName", "createdAt", "updatedAt"]
+    },
+    "SavedMovie": {
+      "title": "SavedMovie",
+      "description": "A movie bookmarked by a user into their cloud watchlist.",
+      "type": "object",
+      "properties": {
+        "userId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$",
+          "description": "Owner Firebase Auth UID."
+        },
+        "slug": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$",
+          "description": "Unique movie slug matching document ID."
+        },
+        "name": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 200,
+          "description": "Vietnamese movie title."
+        },
+        "originName": {
+          "type": "string",
+          "maxLength": 200,
+          "description": "Original movie title."
+        },
+        "posterUrl": {
+          "type": "string",
+          "maxLength": 500,
+          "description": "Movie poster URL."
+        },
+        "thumbUrl": {
+          "type": "string",
+          "maxLength": 500,
+          "description": "Movie backdrop thumbnail URL."
+        },
+        "quality": {
+          "type": "string",
+          "maxLength": 40,
+          "description": "Video quality label such as HD or FHD."
+        },
+        "lang": {
+          "type": "string",
+          "maxLength": 60,
+          "description": "Audio/subtitle language label such as Vietsub or Thuyết Minh."
+        },
+        "episodeCurrent": {
+          "type": "string",
+          "maxLength": 60,
+          "description": "Current episode label."
+        },
+        "year": {
+          "type": "number",
+          "description": "Release year."
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp when bookmarked."
+        }
+      },
+      "required": ["userId", "slug", "name", "createdAt"]
+    }
+  },
+  "firestore": {
+    "/users/{userId}": {
+      "schema": { "$ref": "#/entities/UserProfile" },
+      "description": "Private user profiles isolated strictly to the account owner."
+    },
+    "/users/{userId}/bookmarks/{movieSlug}": {
+      "schema": { "$ref": "#/entities/SavedMovie" },
+      "description": "User-owned saved movie bookmarks subcollection."
+    }
+  }
+}

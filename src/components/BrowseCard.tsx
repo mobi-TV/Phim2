@@ -1,20 +1,99 @@
 'use client';
 
-import React from 'react';
+import React, { useRef } from 'react';
 import Link from 'next/link';
+import { useRouter } from 'next/navigation';
 import { MovieItem } from '@/types/movie';
-import { getImageUrl } from '@/lib/api';
+import { getImageUrl, getMovieAudioBadge, SOURCES } from '@/lib/api';
 
 interface BrowseCardProps {
   movie: MovieItem;
 }
 
+const preloadedBrowseSlugs = new Set<string>();
+const preconnectedBrowseOrigins = new Set<string>();
+
+const SHORT_SOURCE_LABELS: Record<string, string> = {
+  kkphim: 'KKPhim',
+  nguonc: 'NguonC',
+  vsmov: 'VSMOV',
+  phimhayvip: 'PhimHay',
+  film4k: 'Film4K',
+  ophim: 'OPhim',
+  hieugaphim: 'HieuGa',
+  phimhd: 'PhimHD',
+};
+
+function preconnectBrowseOrigin(origin?: string) {
+  if (!origin || typeof document === 'undefined' || preconnectedBrowseOrigins.has(origin)) return;
+  if (!/^https:\/\/[a-z0-9.-]+$/i.test(origin)) return;
+  preconnectedBrowseOrigins.add(origin);
+  const link = document.createElement('link');
+  link.rel = 'preconnect';
+  link.href = origin;
+  link.crossOrigin = 'anonymous';
+  document.head.appendChild(link);
+}
+
+function preloadBrowseWatch(slug: string, router: ReturnType<typeof useRouter>) {
+  if (!slug) return;
+  const href = `/xem-phim/${slug}`;
+  router.prefetch(href);
+  if (!preloadedBrowseSlugs.has(slug)) {
+    preloadedBrowseSlugs.add(slug);
+    if (preloadedBrowseSlugs.size > 120) preloadedBrowseSlugs.clear();
+    fetch(`/api/source?slug=${encodeURIComponent(slug)}&preload=1`, { priority: 'low' } as RequestInit)
+      .then((r) => (r.ok ? r.json() : null))
+      .then((d) => {
+        if (d?.m3u8Origin) preconnectBrowseOrigin(d.m3u8Origin);
+      })
+      .catch(() => {});
+  }
+}
+
 export function BrowseCard({ movie }: BrowseCardProps) {
+  const router = useRouter();
+  const hoverTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const poster = getImageUrl(movie.poster_url || movie.thumb_url);
+  const audioBadge = getMovieAudioBadge(movie);
+  const href = `/xem-phim/${movie.slug}`;
+  const sourceList = Array.isArray(movie.sources) && movie.sources.length > 0 ? movie.sources : ['kkphim'];
+  const fullSourceNames = sourceList.map((s) => SOURCES[s as keyof typeof SOURCES]?.name || SHORT_SOURCE_LABELS[s] || s);
+  const shortLabels = sourceList.map((s) => SHORT_SOURCE_LABELS[s] || SOURCES[s as keyof typeof SOURCES]?.name || s);
+  const visibleSourceLabel =
+    shortLabels.length <= 2
+      ? shortLabels.join(' · ')
+      : `${shortLabels.slice(0, 2).join(' · ')} +${shortLabels.length - 2}`;
+  const sourceTooltip = `Nguồn phim: ${fullSourceNames.join(', ')}`;
+  const isMultiSource = sourceList.length >= 2;
+
+  const handleMouseEnter = () => {
+    if (!movie.slug) return;
+    router.prefetch(href);
+    if (preloadedBrowseSlugs.has(movie.slug)) return;
+    hoverTimerRef.current = setTimeout(() => {
+      preloadBrowseWatch(movie.slug, router);
+    }, 70);
+  };
+
+  const handleMouseLeave = () => {
+    if (hoverTimerRef.current) {
+      clearTimeout(hoverTimerRef.current);
+      hoverTimerRef.current = null;
+    }
+  };
+
+  const handlePointerDown = () => {
+    if (movie.slug) preloadBrowseWatch(movie.slug, router);
+  };
 
   return (
     <Link
-      href={`/phim/${movie.slug}`}
+      href={href}
+      prefetch={false}
+      onMouseEnter={handleMouseEnter}
+      onMouseLeave={handleMouseLeave}
+      onPointerDown={handlePointerDown}
       className="browse__card"
       style={{
         display: 'block',
@@ -34,12 +113,14 @@ export function BrowseCard({ movie }: BrowseCardProps) {
         src={poster}
         alt={movie.name}
         loading="lazy"
+        decoding="async"
+        referrerPolicy="no-referrer"
         onError={(e) => {
           const target = e.currentTarget;
           if (movie.thumb_url && target.src !== movie.thumb_url) {
             target.src = movie.thumb_url;
           } else {
-            target.src = 'https://placehold.co/300x450/141414/e50914?text=LPHIM';
+            target.src = 'https://placehold.co/300x450/141414/8b5cf6?text=NUI+PHIM';
           }
         }}
         style={{
@@ -60,43 +141,79 @@ export function BrowseCard({ movie }: BrowseCardProps) {
           right: '8px',
           display: 'flex',
           justifyContent: 'space-between',
-          alignItems: 'center',
+          alignItems: 'flex-start',
+          gap: '6px',
           zIndex: 2,
           pointerEvents: 'none',
         }}
       >
-        {movie.quality && (
+        <div style={{ display: 'flex', flexDirection: 'column', gap: '4px', alignItems: 'flex-start' }}>
+          {movie.quality && (
+            <span
+              style={{
+                background: 'rgba(139, 92, 246, 0.92)',
+                color: '#fff',
+                padding: '2px 6px',
+                borderRadius: '4px',
+                fontSize: '0.66rem',
+                fontWeight: 800,
+                boxShadow: '0 2px 6px rgba(0,0,0,0.6)',
+              }}
+            >
+              {movie.quality}
+            </span>
+          )}
           <span
-            style={{
-              background: 'var(--red, #e50914)',
-              color: '#fff',
-              padding: '2px 6px',
-              borderRadius: '4px',
-              fontSize: '0.68rem',
-              fontWeight: 800,
-              boxShadow: '0 2px 6px rgba(0,0,0,0.6)',
-            }}
+            className={`fp-audio-badge ${
+              audioBadge.kind === 'dub' ? 'fp-audio-badge--dub' : 'fp-audio-badge--sub'
+            }`}
           >
-            {movie.quality}
+            {audioBadge.label}
           </span>
-        )}
+        </div>
 
-        {movie.episode_current && (
+        <div style={{ display: 'flex', flexDirection: 'column', gap: '4px', alignItems: 'flex-end', maxWidth: '62%' }}>
+          {movie.episode_current && (
+            <span
+              style={{
+                background: 'rgba(10, 10, 16, 0.82)',
+                backdropFilter: 'blur(6px)',
+                border: '1px solid rgba(255,255,255,0.15)',
+                color: '#e9d5ff',
+                padding: '2px 6px',
+                borderRadius: '4px',
+                fontSize: '0.66rem',
+                fontWeight: 700,
+                whiteSpace: 'nowrap',
+                overflow: 'hidden',
+                textOverflow: 'ellipsis',
+                maxWidth: '100%',
+              }}
+            >
+              {movie.episode_current}
+            </span>
+          )}
+
           <span
+            title={sourceTooltip}
             style={{
-              background: 'rgba(0,0,0,0.75)',
-              backdropFilter: 'blur(6px)',
-              border: '1px solid rgba(255,255,255,0.15)',
-              color: '#46d369',
+              background: isMultiSource ? 'rgba(16, 185, 129, 0.92)' : 'rgba(20, 20, 30, 0.88)',
+              border: isMultiSource ? '1px solid rgba(110, 231, 183, 0.55)' : '1px solid rgba(255,255,255,0.18)',
+              color: isMultiSource ? '#ecfdf5' : '#e4e4e7',
               padding: '2px 6px',
               borderRadius: '4px',
-              fontSize: '0.68rem',
-              fontWeight: 700,
+              fontSize: '0.6rem',
+              fontWeight: 800,
+              whiteSpace: 'nowrap',
+              overflow: 'hidden',
+              textOverflow: 'ellipsis',
+              maxWidth: '100%',
+              boxShadow: '0 2px 6px rgba(0,0,0,0.5)',
             }}
           >
-            {movie.episode_current}
+            {visibleSourceLabel}
           </span>
-        )}
+        </div>
       </div>
 
       {/* ALWAYS-VISIBLE Gradient Caption at Bottom */}

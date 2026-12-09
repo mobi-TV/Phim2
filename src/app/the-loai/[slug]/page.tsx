@@ -1,5 +1,5 @@
 import { notFound } from 'next/navigation';
-import { getMoviesByGenre, getImageUrl } from '@/lib/api';
+import { getMoviesByGenre, slimMovieCard } from '@/lib/api';
 import BrowseMoviesView from '@/components/BrowseMoviesView';
 
 export const revalidate = 180;
@@ -12,6 +12,7 @@ interface GenrePageProps {
     page?: string;
     sort?: string;
     year?: string;
+    lang?: string;
   }>;
 }
 
@@ -42,7 +43,7 @@ const GENRE_TITLES: Record<string, string> = {
 
 export default async function GenrePage({ params, searchParams }: GenrePageProps) {
   const { slug } = await params;
-  const { page, sort, year } = await searchParams;
+  const { page, sort, year, lang } = await searchParams;
   const currentPage = page ? parseInt(page, 10) || 1 : 1;
 
   const data = await getMoviesByGenre(slug, currentPage);
@@ -51,25 +52,28 @@ export default async function GenrePage({ params, searchParams }: GenrePageProps
     notFound();
   }
 
-  const movies = data.data.items;
+  const movies = data.data.items.map((m) => slimMovieCard(m));
   const title = GENRE_TITLES[slug] || data.data.titlePage || `Thể loại: ${slug}`;
   const totalItems = data.data.params?.pagination?.totalItems || (movies.length > 0 ? 200 : 0);
   const totalPages = Math.max(1, data.data.params?.pagination?.pageRanges || Math.ceil(totalItems / 20));
-  const heroBackdrop = movies[0] ? getImageUrl(movies[0].thumb_url || movies[0].poster_url) : '';
-
   return (
-    <section className="browse" id="browse" style={{ display: 'block', paddingTop: 68 }}>
-      <div className="browse__hero" id="browse-hero">
-        <div
-          className="browse__hero-bg"
-          id="browse-hero-bg"
-          style={{ backgroundImage: `url(${heroBackdrop})` }}
-        ></div>
-        <div className="browse__hero-gradient"></div>
-        <div className="browse__hero-content">
-          <h1 className="browse__hero-title" id="browse-title">{title}</h1>
-          <p className="browse__hero-count" id="browse-count">Tổng cộng {totalItems} bộ phim</p>
-        </div>
+    <section className="browse" id="browse" style={{ display: 'block', paddingTop: 84 }}>
+      <div
+        style={{
+          padding: '16px var(--row-pad, 24px) 6px',
+          display: 'flex',
+          alignItems: 'baseline',
+          justifyContent: 'space-between',
+          flexWrap: 'wrap',
+          gap: '10px',
+        }}
+      >
+        <h1 className="browse__hero-title" id="browse-title" style={{ fontSize: '1.85rem', marginBottom: 0 }}>
+          {title}
+        </h1>
+        <p className="browse__hero-count" id="browse-count" style={{ margin: 0 }}>
+          Tổng cộng {totalItems} bộ phim
+        </p>
       </div>
 
       <BrowseMoviesView
@@ -79,6 +83,7 @@ export default async function GenrePage({ params, searchParams }: GenrePageProps
         basePath={`/the-loai/${slug}`}
         initialSort={sort}
         initialYear={year}
+        initialLang={lang}
       />
     </section>
   );

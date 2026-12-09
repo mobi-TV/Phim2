@@ -545,7 +545,7 @@ export async function POST(req: NextRequest) {
 
     if (!hasMovieIntent) {
       return NextResponse.json({
-        content: `Chào bạn! Mình là **Trợ lý AI LPhim** 🤖✨\n\nMình chuyên về tư vấn, tóm tắt nội dung phim và hỗ trợ trải nghiệm xem phim trên LPhim.\n\nBạn có thể hỏi mình:\n• *"Gợi ý phim hài hước cuối tuần"*\n• *"Phim hành động Hàn Quốc nào hay?"*\n• *"Tóm tắt phim Spider-Man"*\n• *"Cách lưu phim hoặc chuyển tập"*...\n\nBạn đang muốn tìm bộ phim như thế nào nào? 🎬🍿`,
+        content: `Chào bạn! Mình là **Trợ lý AI Núi Phim** 🤖✨\n\nMình chuyên về tư vấn, tóm tắt nội dung phim và hỗ trợ trải nghiệm xem phim trên Núi Phim.\n\nBạn có thể hỏi mình:\n• *"Gợi ý phim hài hước cuối tuần"*\n• *"Phim hành động Hàn Quốc nào hay?"*\n• *"Tóm tắt phim Spider-Man"*\n• *"Cách lưu phim hoặc chuyển tập"*...\n\nBạn đang muốn tìm bộ phim như thế nào nào? 🎬🍿`,
         recommendations: [
           { name: '🔥 Top Phim Mới Nhất', slug: 'danh-sach/phim-moi-cap-nhat' },
           { name: '💥 Phim Hành Động', slug: 'the-loai/hanh-dong' },
@@ -593,7 +593,7 @@ export async function POST(req: NextRequest) {
       if (matchedMoodInfo) {
         replyContent = `Dưới đây là các bộ phim tuyệt vời **${matchedMoodInfo.desc}** dành riêng cho bạn:\n\n`;
       } else {
-        replyContent = `Dưới đây là danh sách các bộ phim cực hay và chất lượng trên LPhim theo yêu cầu **"${userQuery}"** của bạn:\n\n`;
+        replyContent = `Dưới đây là danh sách các bộ phim cực hay và chất lượng trên Núi Phim theo yêu cầu **"${userQuery}"** của bạn:\n\n`;
       }
 
       topMovies.forEach((m: any, idx: number) => {
@@ -607,13 +607,13 @@ export async function POST(req: NextRequest) {
 
         recommendations.push({
           name: m.name,
-          slug: `phim/${m.slug}`,
+          slug: `xem-phim/${m.slug}`,
         });
       });
 
       replyContent += `👉 Bạn có thể bấm trực tiếp vào các nút phim bên dưới để xem ngay lập tức nhé!`;
     } else {
-      replyContent = `Chào bạn! Đối với câu hỏi **"${userQuery}"**, bạn có thể tham khảo các danh mục phim hot nhất hiện nay trên LPhim hoặc nhập từ khóa cụ thể (tên phim, tên diễn viên) để mình tìm kiếm chính xác nhất cho bạn nhé!`;
+      replyContent = `Chào bạn! Đối với câu hỏi **"${userQuery}"**, bạn có thể tham khảo các danh mục phim hot nhất hiện nay trên Núi Phim hoặc nhập từ khóa cụ thể (tên phim, tên diễn viên) để mình tìm kiếm chính xác nhất cho bạn nhé!`;
       recommendations.push(
         { name: '🔥 Top Phim Mới Nhất', slug: 'danh-sach/phim-moi-cap-nhat' },
         { name: '🎬 Phim Chiếu Rạp', slug: 'the-loai/hanh-dong' },

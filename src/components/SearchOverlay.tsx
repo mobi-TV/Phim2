@@ -209,7 +209,7 @@ export default function SearchOverlay() {
               className="search-card"
               onClick={() => {
                 setIsOpen(false);
-                router.push(`/phim/${movie.slug}`);
+                router.push(`/xem-phim/${movie.slug}`);
               }}
             >
               <img

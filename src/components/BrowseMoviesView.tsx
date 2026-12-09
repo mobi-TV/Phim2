@@ -2,6 +2,7 @@
 
 import React, { useState, useMemo, useEffect } from 'react';
 import { MovieItem } from '@/types/movie';
+import { getMovieAudioType } from '@/lib/api';
 import BrowseCard from '@/components/BrowseCard';
 import { Pagination } from '@/components/Pagination';
 
@@ -12,6 +13,7 @@ interface BrowseMoviesViewProps {
   basePath: string;
   initialSort?: string;
   initialYear?: string;
+  initialLang?: string;
 }
 
 export default function BrowseMoviesView({
@@ -21,18 +23,21 @@ export default function BrowseMoviesView({
   basePath,
   initialSort = 'default',
   initialYear = 'all',
+  initialLang = 'all',
 }: BrowseMoviesViewProps) {
   const [sortBy, setSortBy] = useState<string>(initialSort);
   const [yearFilter, setYearFilter] = useState<string>(initialYear);
+  const [langFilter, setLangFilter] = useState<string>(initialLang);
 
   // Sync state if props change (e.g. Navigation)
   useEffect(() => {
     setSortBy(initialSort || 'default');
     setYearFilter(initialYear || 'all');
-  }, [initialSort, initialYear]);
+    setLangFilter(initialLang || 'all');
+  }, [initialSort, initialYear, initialLang]);
 
   // Update browser URL query params without reloading
-  const updateUrl = (newSort: string, newYear: string) => {
+  const updateUrl = (newSort: string, newYear: string, newLang: string) => {
     if (typeof window === 'undefined') return;
     try {
       const url = new URL(window.location.href);
@@ -48,6 +53,12 @@ export default function BrowseMoviesView({
         url.searchParams.delete('year');
       }
 
+      if (newLang && newLang !== 'all') {
+        url.searchParams.set('lang', newLang);
+      } else {
+        url.searchParams.delete('lang');
+      }
+
       window.history.replaceState(null, '', url.toString());
     } catch {}
   };
@@ -55,20 +66,41 @@ export default function BrowseMoviesView({
   const handleSortChange = (e: React.ChangeEvent<HTMLSelectElement>) => {
     const val = e.target.value;
     setSortBy(val);
-    updateUrl(val, yearFilter);
+    updateUrl(val, yearFilter, langFilter);
   };
 
   const handleYearChange = (e: React.ChangeEvent<HTMLSelectElement>) => {
     const val = e.target.value;
     setYearFilter(val);
-    updateUrl(sortBy, val);
+    updateUrl(sortBy, val, langFilter);
+  };
+
+  const handleLangChange = (val: string) => {
+    setLangFilter(val);
+    updateUrl(sortBy, yearFilter, val);
   };
 
   const handleReset = () => {
     setSortBy('default');
     setYearFilter('all');
-    updateUrl('default', 'all');
+    setLangFilter('all');
+    updateUrl('default', 'all', 'all');
   };
+
+  // Count audio types on current page for quick visibility
+  const audioCounts = useMemo(() => {
+    let dub = 0;
+    let sub = 0;
+    const seen = new Set<string>();
+    for (const m of initialMovies) {
+      const slug = (m.slug || '').trim();
+      if (slug && seen.has(slug)) continue;
+      if (slug) seen.add(slug);
+      if (getMovieAudioType(m) === 'thuyet-minh') dub++;
+      else sub++;
+    }
+    return { dub, sub, total: dub + sub };
+  }, [initialMovies]);
 
   // Process movies based on filter & sort
   const displayedMovies = useMemo(() => {
@@ -81,7 +113,14 @@ export default function BrowseMoviesView({
       return true;
     });
 
-    // 1. Filter by Year
+    // 1. Filter by Audio / Subtitle (Thuyết Minh vs Phụ Đề Vietsub)
+    if (langFilter === 'thuyet-minh') {
+      result = result.filter((m) => getMovieAudioType(m) === 'thuyet-minh');
+    } else if (langFilter === 'vietsub') {
+      result = result.filter((m) => getMovieAudioType(m) === 'vietsub');
+    }
+
+    // 2. Filter by Year
     if (yearFilter !== 'all') {
       if (yearFilter === 'older') {
         result = result.filter((m) => (m.year ? m.year < 2020 : false));
@@ -91,7 +130,7 @@ export default function BrowseMoviesView({
       }
     }
 
-    // 2. Sort
+    // 3. Sort
     switch (sortBy) {
       case 'name-asc':
       case 'name':
@@ -109,35 +148,69 @@ export default function BrowseMoviesView({
         break;
       case 'default':
       default:
-        // Keep initial API order
         break;
     }
 
     return result;
-  }, [initialMovies, sortBy, yearFilter]);
+  }, [initialMovies, sortBy, yearFilter, langFilter]);
 
   // Compute pagination basePath preserving sort & filter query params
   const paginationBasePath = useMemo(() => {
     const params = new URLSearchParams();
     if (sortBy && sortBy !== 'default') params.set('sort', sortBy);
     if (yearFilter && yearFilter !== 'all') params.set('year', yearFilter);
+    if (langFilter && langFilter !== 'all') params.set('lang', langFilter);
     const queryString = params.toString();
     if (!queryString) return basePath;
     const sep = basePath.includes('?') ? '&' : '?';
     return `${basePath}${sep}${queryString}`;
-  }, [basePath, sortBy, yearFilter]);
+  }, [basePath, sortBy, yearFilter, langFilter]);
 
-  const isFiltered = (sortBy && sortBy !== 'default') || (yearFilter && yearFilter !== 'all');
+  const isFiltered =
+    (sortBy && sortBy !== 'default') ||
+    (yearFilter && yearFilter !== 'all') ||
+    (langFilter && langFilter !== 'all');
 
   return (
     <>
-      {/* Toolbar with Interactive Sắp xếp & Năm */}
+      {/* Toolbar with Interactive Thuyết Minh / Vietsub, Sắp xếp & Năm */}
       <div className="browse__toolbar" style={{ flexWrap: 'wrap', gap: '14px' }}>
-        <div style={{ display: 'flex', alignItems: 'center', gap: '16px', flexWrap: 'wrap' }}>
+        <div style={{ display: 'flex', alignItems: 'center', gap: '14px', flexWrap: 'wrap' }}>
+          {/* Audio / Subtitle Segmented Filter */}
+          <div className="fp-lang-filter" role="group" aria-label="Lọc theo Thuyết minh hoặc Phụ đề">
+            <button
+              type="button"
+              onClick={() => handleLangChange('all')}
+              className={`fp-lang-filter__btn ${langFilter === 'all' ? 'active' : ''}`}
+            >
+              Tất cả ({audioCounts.total})
+            </button>
+            <button
+              type="button"
+              onClick={() => handleLangChange('thuyet-minh')}
+              className={`fp-lang-filter__btn fp-lang-filter__btn--dub ${
+                langFilter === 'thuyet-minh' ? 'active' : ''
+              }`}
+            >
+              <i className="fas fa-microphone-lines"></i>
+              <span>Thuyết Minh ({audioCounts.dub})</span>
+            </button>
+            <button
+              type="button"
+              onClick={() => handleLangChange('vietsub')}
+              className={`fp-lang-filter__btn fp-lang-filter__btn--sub ${
+                langFilter === 'vietsub' ? 'active' : ''
+              }`}
+            >
+              <i className="fas fa-closed-captioning"></i>
+              <span>Chỉ Phụ Đề / Vietsub ({audioCounts.sub})</span>
+            </button>
+          </div>
+
           {/* Sort Dropdown */}
           <div className="browse__sort" style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
             <label htmlFor="browse-sort" style={{ fontWeight: 600, color: 'var(--white, #fff)', display: 'flex', alignItems: 'center', gap: '6px' }}>
-              <i className="fas fa-arrow-down-wide-short" style={{ color: 'var(--red, #e50914)' }}></i>
+              <i className="fas fa-arrow-down-wide-short" style={{ color: '#a855f7' }}></i>
               <span>Sắp xếp:</span>
             </label>
             <select
@@ -167,7 +240,7 @@ export default function BrowseMoviesView({
           {/* Year Filter Dropdown */}
           <div className="browse__sort" style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
             <label htmlFor="browse-year" style={{ fontWeight: 600, color: 'var(--white, #fff)', display: 'flex', alignItems: 'center', gap: '6px' }}>
-              <i className="fas fa-calendar-days" style={{ color: 'var(--red, #e50914)' }}></i>
+              <i className="fas fa-calendar-days" style={{ color: '#a855f7' }}></i>
               <span>Năm:</span>
             </label>
             <select
@@ -204,10 +277,10 @@ export default function BrowseMoviesView({
               type="button"
               onClick={handleReset}
               style={{
-                background: 'rgba(229, 9, 20, 0.15)',
-                color: '#ff4d4f',
-                border: '1px solid rgba(229, 9, 20, 0.4)',
-                borderRadius: '6px',
+                background: 'rgba(139, 61, 255, 0.16)',
+                color: '#d8b4fe',
+                border: '1px solid rgba(168, 85, 247, 0.4)',
+                borderRadius: '8px',
                 padding: '6px 12px',
                 fontSize: '0.8rem',
                 fontWeight: 600,
@@ -227,7 +300,7 @@ export default function BrowseMoviesView({
 
         <div style={{ display: 'flex', alignItems: 'center', gap: '12px' }}>
           {isFiltered && (
-            <span style={{ fontSize: '0.82rem', color: '#ff4d4f', fontWeight: 600 }}>
+            <span style={{ fontSize: '0.82rem', color: '#c084fc', fontWeight: 600 }}>
               (Hiển thị {displayedMovies.length} phim)
             </span>
           )}
@@ -267,19 +340,19 @@ export default function BrowseMoviesView({
         >
           <i className="fas fa-filter" style={{ fontSize: '2.5rem', marginBottom: '14px', color: '#666' }}></i>
           <p style={{ fontSize: '1.05rem', fontWeight: 700, color: '#fff', marginBottom: '8px' }}>
-            Không có phim nào phù hợp với bộ lọc đã chọn
+            Không có phim nào phù hợp với bộ lọc đã chọn ở trang này
           </p>
           <p style={{ fontSize: '0.85rem', marginBottom: '18px' }}>
-            Vui lòng thử chọn năm phát hành khác hoặc đặt lại bộ lọc.
+            Vui lòng thử chuyển sang trang khác hoặc đặt lại bộ lọc Thuyết Minh / Vietsub.
           </p>
           <button
             type="button"
             onClick={handleReset}
             style={{
-              background: 'var(--red, #e50914)',
+              background: 'linear-gradient(135deg, #8b3dff 0%, #6d28d9 100%)',
               color: '#fff',
               border: 'none',
-              padding: '8px 20px',
+              padding: '9px 22px',
               borderRadius: '20px',
               fontSize: '0.85rem',
               fontWeight: 700,

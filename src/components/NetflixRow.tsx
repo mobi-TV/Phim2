@@ -21,7 +21,7 @@ export default function NetflixRow({ title, viewAllLink, movies }: NetflixRowPro
     <section className="row">
       <div className="row__header">
         {viewAllLink ? (
-          <Link href={viewAllLink} className="row__title">
+          <Link href={viewAllLink} prefetch={false} className="row__title">
             {title} <i className="fas fa-chevron-right" style={{ fontSize: '0.8rem' }}></i>
           </Link>
         ) : (

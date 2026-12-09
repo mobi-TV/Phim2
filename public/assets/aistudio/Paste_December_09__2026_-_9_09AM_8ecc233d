@@ -1,0 +1,875 @@
+/**
+ * PHIMHAY CMS SOURCE MODULE (Live api.phimhay.lat/api/movie + OPhim/KKPhim Dual-Path Fallback)
+ * Tích hợp đầy đủ kho phim Việt Nam từ https://api.phimhay.lat:
+ * - Luồng chính (Live 2026): /api/movie/hot, /api/movie/filterV2, /api/movie/detail/{id},
+ *   /api/movie/seasons?mId={id}, /api/movie/season/episodes?sId={sId}&type=1
+ * - Fallback chuẩn OPhim/KKPhim: /danh-sach/..., /v1/api/danh-sach/..., /phim/{slug}, /v1/api/phim/{slug}
+ * - Timeout 8000ms (AbortSignal.timeout) + tối đa 1 lần retry nhẹ khi lỗi mạng/5xx (không retry 404)
+ * - Tự động chuẩn hóa ảnh TMDB (/abc.jpg -> image.tmdb.org) và ảnh CDN (pathImage / img.phimhay.lat)
+ * - Tách đầy đủ Vietsub / Thuyết Minh / Lồng Tiếng, ưu tiên link .m3u8 trực tiếp trên link embed dự phòng
+ */
+
+const fs = require("fs");
+const path = require("path");
+const { resolveReadablePath } = require("./common-utils");
+
+const DEFAULT_PHIMHAY_BASE = "https://api.phimhay.lat";
+const DEFAULT_PHIMHAY_CDN = "https://img.phimhay.lat";
+const TMDB_IMG_POSTER = "https://image.tmdb.org/t/p/w500";
+const TMDB_IMG_BACKDROP = "https://image.tmdb.org/t/p/w1280";
+const REQUEST_TIMEOUT_MS = 8000;
+const NEWEST_CACHE_TTL_MS = 5 * 60 * 1000;
+const DETAIL_CACHE_TTL_MS = 15 * 60 * 1000;
+const RATE_LIMIT_COOLDOWN_MS = 45 * 1000;
+
+const DEFAULT_HEADERS = {
+    "Accept": "application/json, text/plain, */*",
+    "Referer": "https://phimhay.lat/",
+    "Origin": "https://phimhay.lat",
+    "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/128.0.0.0 Safari/537.36"
+};
+
+const newestCache = new Map();
+const detailCache = new Map();
+const slugToPublicIdCache = new Map();
+let rateLimitedUntil = 0;
+
+function getPhimHayBaseUrl() {
+    const possiblePaths = [
+        resolveReadablePath(path.join(__dirname, "api_endpoints.json")),
+        path.join(__dirname, "api_endpoints.json"),
+        path.join(process.cwd(), "api_endpoints.json")
+    ];
+    for (const p of possiblePaths) {
+        try {
+            if (fs.existsSync(p)) {
+                const json = JSON.parse(fs.readFileSync(p, "utf-8"));
+                if (json && typeof json.phimhay === "string" && json.phimhay.trim()) {
+                    return json.phimhay.trim().replace(/\/+$/, "");
+                }
+            }
+        } catch (_) {}
+    }
+    return DEFAULT_PHIMHAY_BASE;
+}
+
+function stripVietnameseTones(str) {
+    if (!str) return "";
+    return String(str)
+        .normalize("NFD")
+        .replace(/[\u0300-\u036f]/g, "")
+        .replace(/đ/g, "d")
+        .replace(/Đ/g, "D")
+        .toLowerCase()
+        .replace(/[^a-z0-9\s]/g, " ")
+        .replace(/\s+/g, " ")
+        .trim();
+}
+
+function slugifyTitle(str) {
+    return stripVietnameseTones(str).replace(/\s+/g, "-").replace(/^-|-$/g, "");
+}
+
+function parseEpisodeNum(epName, fallbackIndex = 0) {
+    if (typeof epName === "number" && Number.isFinite(epName)) return epName;
+    const s = String(epName || "").trim();
+    if (!s || /^full$/i.test(s)) return 1;
+    const m = s.match(/(\d+)/);
+    return m ? parseInt(m[1], 10) : (fallbackIndex + 1);
+}
+
+/**
+ * Chuẩn hóa URL hình ảnh: hỗ trợ link tuyệt đối, TMDB path (/xyz.jpg) và CDN nội bộ
+ */
+function resolvePhimHayImage(rawUrl, cdnDomain = DEFAULT_PHIMHAY_CDN, isBackdrop = false) {
+    if (!rawUrl || typeof rawUrl !== "string") return "";
+    const trimmed = rawUrl.trim();
+    if (!trimmed) return "";
+    if (/^https?:\/\//i.test(trimmed)) return trimmed;
+    if (trimmed.startsWith("//")) return `https:${trimmed}`;
+    // TMDB image hash pattern: /1JBzT0e6BJ4DzH4AcvvZelm6bSi.jpg
+    if (/^\/[A-Za-z0-9_-]{18,40}\.(jpg|jpeg|png|webp)$/i.test(trimmed)) {
+        return `${isBackdrop ? TMDB_IMG_BACKDROP : TMDB_IMG_POSTER}${trimmed}`;
+    }
+    const base = String(cdnDomain || DEFAULT_PHIMHAY_CDN).trim().replace(/\/+$/, "");
+    const cleanPath = trimmed.replace(/^\/+/, "");
+    return `${base}/${cleanPath}`;
+}
+
+function extractRoPhimImages(item) {
+    const posters = Array.isArray(item?.images?.posters) ? item.images.posters : [];
+    const backdrops = Array.isArray(item?.images?.backdrops) ? item.images.backdrops : [];
+    const horizontalPosters = Array.isArray(item?.images?.horizontal_posters) ? item.images.horizontal_posters : [];
+
+    const rawPoster = posters[0]?.path || posters[0]?.url || item?.poster_url || item?.thumb_url || "";
+    const rawBg =
+        backdrops[0]?.path ||
+        backdrops[0]?.url ||
+        horizontalPosters[0]?.path ||
+        horizontalPosters[0]?.url ||
+        item?.thumb_url ||
+        rawPoster;
+
+    const poster = resolvePhimHayImage(rawPoster, DEFAULT_PHIMHAY_CDN, false);
+    const background = resolvePhimHayImage(rawBg, DEFAULT_PHIMHAY_CDN, true) || poster;
+    return { poster, background };
+}
+
+/**
+ * Phân loại nhãn âm thanh (Vietsub / Thuyết Minh / Lồng Tiếng)
+ */
+function classifyPhimHayAudio(serverName = "", fallbackLang = "", versionType = null) {
+    if (Number(versionType) === 3) {
+        return { audioLabel: "Thuyết Minh", isTm: true, isLt: false };
+    }
+    if (Number(versionType) === 2) {
+        return { audioLabel: "Lồng Tiếng", isTm: true, isLt: true };
+    }
+    const text = `${serverName || ""} ${fallbackLang || ""}`.toLowerCase();
+    if (/(thuyết\s*minh|thuyet\s*minh|\btm\b)/i.test(text)) {
+        return { audioLabel: "Thuyết Minh", isTm: true, isLt: false };
+    }
+    if (/(lồng\s*tiếng|long\s*tieng|\blt\b|dubbed)/i.test(text)) {
+        return { audioLabel: "Lồng Tiếng", isTm: true, isLt: true };
+    }
+    return { audioLabel: "Vietsub", isTm: false, isLt: false };
+}
+
+function delay(ms) {
+    return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+/**
+ * Fetch JSON với timeout 8000ms + 1 lần retry nhẹ khi lỗi mạng/5xx (không retry 404/422)
+ */
+async function fetchPhimHayJson(url, { timeoutMs = REQUEST_TIMEOUT_MS, retries = 1 } = {}) {
+    if (Date.now() < rateLimitedUntil) {
+        return { ok: false, status: 429, data: null, notFound: false };
+    }
+
+    let lastErr = null;
+    for (let attempt = 0; attempt <= retries; attempt++) {
+        try {
+            const res = await fetch(url, {
+                method: "GET",
+                headers: DEFAULT_HEADERS,
+                signal: AbortSignal.timeout(timeoutMs)
+            });
+
+            if (res.status === 429) {
+                rateLimitedUntil = Date.now() + RATE_LIMIT_COOLDOWN_MS;
+                return { ok: false, status: 429, data: null, notFound: false };
+            }
+            if (res.status === 404 || res.status === 422) {
+                return { ok: false, status: res.status, data: null, notFound: res.status === 404 };
+            }
+            if (res.status >= 500 && attempt < retries) {
+                await delay(250);
+                continue;
+            }
+            if (!res.ok) {
+                return { ok: false, status: res.status, data: null, notFound: false };
+            }
+
+            const text = await res.text();
+            if (!text || (!text.trim().startsWith("{") && !text.trim().startsWith("["))) {
+                return { ok: false, status: res.status, data: null, notFound: false };
+            }
+            const data = JSON.parse(text);
+            if (data && data.status === false && !data.movie && !data.items && !data.data && !data.result) {
+                return { ok: false, status: res.status, data, notFound: true };
+            }
+            return { ok: true, status: res.status, data, notFound: false };
+        } catch (err) {
+            lastErr = err;
+            if (attempt < retries) {
+                await delay(250);
+                continue;
+            }
+        }
+    }
+
+    return { ok: false, status: 0, data: null, notFound: false, error: lastErr?.message || "network_error" };
+}
+
+function normalizeRoPhimItem(item) {
+    if (!item || !(item.public_id || item._id || item.slug) || !(item.title || item.name)) return null;
+    const publicId = String(item.public_id || item._id || item.id || item.slug).trim();
+    const slug = String(item.slug || publicId).trim();
+    if (slug && publicId && slug !== publicId) {
+        slugToPublicIdCache.set(slug, publicId);
+    }
+
+    const isSeries = Number(item.type) === 2 || item.type === "series" || Number(item.total_episodes) > 1;
+    const { poster, background } = extractRoPhimImages(item);
+    const title = String(item.title || item.name).trim();
+    const orig = String(item.english_title || item.original_title || item.origin_name || "").trim();
+
+    let epCurrent = isSeries ? "Tập Mới" : "FULL";
+    if (item.episode_current) {
+        epCurrent = String(item.episode_current);
+    } else if (item.latest_episode && typeof item.latest_episode === "object") {
+        const vals = Object.values(item.latest_episode).map((n) => Number(n)).filter((n) => Number.isFinite(n) && n > 0);
+        if (vals.length > 0) epCurrent = `Tập ${Math.max(...vals)}`;
+    }
+
+    let langLabel = "Vietsub";
+    if (item.latest_episode && typeof item.latest_episode === "object") {
+        const hasTm = Boolean(item.latest_episode["3"]);
+        const hasLt = Boolean(item.latest_episode["2"]);
+        const hasSub = Boolean(item.latest_episode["1"]);
+        if (hasTm && hasSub) langLabel = "Vietsub + Thuyết Minh";
+        else if (hasTm) langLabel = "Thuyết Minh";
+        else if (hasLt) langLabel = "Lồng Tiếng";
+    }
+
+    const voteRaw = Number(item.imdb_rating || item.imdb_score || 0);
+    return {
+        id: `phimhay_${publicId}`,
+        publicId,
+        slug,
+        type: isSeries ? "series" : "movie",
+        name: title,
+        origin_name: orig,
+        originName: orig,
+        poster,
+        background,
+        year: item.year ? String(item.year) : undefined,
+        releaseInfo: item.year ? String(item.year) : undefined,
+        episodeCurrent: epCurrent,
+        quality: item.quality || "FHD",
+        lang: langLabel,
+        tmdbVote: voteRaw > 0 ? voteRaw.toFixed(1) : undefined,
+        posterShape: "landscape",
+        description: `${orig || title}${item.year ? ` • Năm: ${item.year}` : ""} • [PhimHay VIP]`,
+        source: "PhimHay",
+        sourceTag: "PhimHay",
+        isAnime: Boolean(item.is_hoathinh)
+    };
+}
+
+function normalizeOphimListItem(item, cdnDomain = DEFAULT_PHIMHAY_CDN) {
+    if (!item || !item.slug || !item.name) return null;
+    const inferredSeries =
+        item.type === "series" ||
+        item.type === "tv" ||
+        (item.episode_total && String(item.episode_total) !== "1" && !/^1\s*tập$/i.test(String(item.episode_total))) ||
+        (item.episode_current && /tập\s*\d+/i.test(String(item.episode_current)) && !/full/i.test(String(item.episode_current)));
+
+    const poster = resolvePhimHayImage(item.poster_url || item.thumb_url, cdnDomain, false);
+    const background = resolvePhimHayImage(item.thumb_url || item.poster_url, cdnDomain, true) || poster;
+    const orig = item.origin_name || item.original_name || "";
+
+    return {
+        id: `phimhay_${item.slug}`,
+        slug: item.slug,
+        type: inferredSeries ? "series" : "movie",
+        name: item.name,
+        origin_name: orig,
+        originName: orig,
+        poster,
+        background,
+        year: item.year ? String(item.year) : undefined,
+        releaseInfo: item.year ? String(item.year) : undefined,
+        episodeCurrent: item.episode_current || (inferredSeries ? "Tập Mới" : "FULL"),
+        quality: item.quality || "FHD",
+        lang: item.lang || "Vietsub",
+        tmdbVote: item.tmdb?.vote_average ? Number(item.tmdb.vote_average).toFixed(1) : undefined,
+        posterShape: "landscape",
+        description: `${orig}${item.year ? ` • Năm: ${item.year}` : ""} • [PhimHay]`,
+        source: "PhimHay",
+        sourceTag: "PhimHay"
+    };
+}
+
+/**
+ * Lấy danh sách phim mới/hot từ api.phimhay.lat
+ * 1. Live /api/movie/filterV2 (+ /api/movie/hot cho trang 1)
+ * 2. Fallback OPhim /danh-sach/phim-moi-cap-nhat -> /v1/api/danh-sach/phim-moi-cap-nhat
+ */
+async function fetchPhimHayNewest(page = 1, { limit = 24, type = null, versions = null, year = null } = {}) {
+    const safePage = Math.max(1, parseInt(page, 10) || 1);
+    const safeLimit = Math.min(Math.max(parseInt(limit, 10) || 24, 6), 40);
+    const verStr = versions ? String(versions).trim() : "";
+    const yrStr = year ? String(year).replace(/[^0-9]/g, "") : "";
+    const cacheKey = `${safePage}_${safeLimit}_${type || "all"}_${verStr || "all"}_${yrStr || "all"}`;
+    const cached = newestCache.get(cacheKey);
+    if (cached && (Date.now() - cached.fetchedAt) < NEWEST_CACHE_TTL_MS) {
+        return cached.result;
+    }
+
+    const baseUrl = getPhimHayBaseUrl();
+    const params = [`page=${safePage}`, `limit=${safeLimit}`];
+    if (type === "movie") params.push("type=1");
+    else if (type === "series") params.push("type=2");
+    if (verStr) params.push(`versions=${encodeURIComponent(verStr)}`);
+    if (yrStr.length === 4) params.push(`years=${encodeURIComponent(yrStr)}`);
+
+    // 1. Live RoPhim/PhimHay REST API (/api/movie/filterV2 & /api/movie/hot)
+    const tasks = [
+        fetchPhimHayJson(`${baseUrl}/api/movie/filterV2?${params.join("&")}`)
+    ];
+    if (safePage === 1 && !type && !verStr && !yrStr) {
+        tasks.push(fetchPhimHayJson(`${baseUrl}/api/movie/hot`));
+    }
+
+    const settled = await Promise.allSettled(tasks);
+    const filterRes = settled[0]?.status === "fulfilled" ? settled[0].value : null;
+    const hotRes = settled[1]?.status === "fulfilled" ? settled[1].value : null;
+
+    const merged = [];
+    const seenIds = new Set();
+    const pushItem = (it) => {
+        if (!it || !it.id || seenIds.has(it.id)) return;
+        seenIds.add(it.id);
+        merged.push(it);
+    };
+
+    if (hotRes?.ok && Array.isArray(hotRes.data?.result)) {
+        hotRes.data.result.map(normalizeRoPhimItem).filter(Boolean).forEach(pushItem);
+    }
+    if (filterRes?.ok) {
+        const rawArr = Array.isArray(filterRes.data?.result?.items)
+            ? filterRes.data.result.items
+            : (Array.isArray(filterRes.data?.result) ? filterRes.data.result : []);
+        rawArr.map(normalizeRoPhimItem).filter(Boolean).forEach(pushItem);
+    }
+
+    if (merged.length > 0) {
+        const totalPages = Number(filterRes?.data?.result?.page_count || filterRes?.data?.result?.totalPages || 40);
+        const result = {
+            items: merged,
+            cdnDomain: DEFAULT_PHIMHAY_CDN,
+            pagination: { currentPage: safePage, totalPages: Math.max(safePage, totalPages) }
+        };
+        newestCache.set(cacheKey, { fetchedAt: Date.now(), result });
+        return result;
+    }
+
+    // 2. Fallback chuẩn OPhim/KKPhim kép (root -> /v1/api)
+    let res = await fetchPhimHayJson(`${baseUrl}/danh-sach/phim-moi-cap-nhat?page=${safePage}`);
+    if (!res.ok && res.notFound) {
+        res = await fetchPhimHayJson(`${baseUrl}/v1/api/danh-sach/phim-moi-cap-nhat?page=${safePage}`);
+    }
+
+    if (!res.ok || !res.data) {
+        return { items: [], cdnDomain: DEFAULT_PHIMHAY_CDN, pagination: null };
+    }
+
+    const cdnDomain = res.data.pathImage || res.data.data?.APP_DOMAIN_CDN_IMAGE || DEFAULT_PHIMHAY_CDN;
+    const rawItems =
+        (Array.isArray(res.data.items) && res.data.items) ||
+        (Array.isArray(res.data.data?.items) && res.data.data.items) ||
+        [];
+    const items = rawItems.map((it) => normalizeOphimListItem(it, cdnDomain)).filter(Boolean);
+    const pagination = res.data.pagination || res.data.data?.params?.pagination || null;
+
+    const result = { items, cdnDomain, pagination };
+    if (items.length > 0) {
+        newestCache.set(cacheKey, { fetchedAt: Date.now(), result });
+    }
+    return result;
+}
+
+/**
+ * Tìm kiếm phim trên api.phimhay.lat:
+ * 1. Live /api/movie/filterV2?q={keyword}
+ * 2. Fallback OPhim /v1/api/tim-kiem -> /tim-kiem -> lọc client trên danh sách mới
+ */
+async function searchPhimHay(keyword, page = 1) {
+    const cleanKw = String(keyword || "").trim();
+    if (!cleanKw) return [];
+
+    const safePage = Math.max(1, parseInt(page, 10) || 1);
+    const baseUrl = getPhimHayBaseUrl();
+    const encodedKw = encodeURIComponent(cleanKw);
+
+    // 1. Live /api/movie/filterV2?q=...
+    const v2Res = await fetchPhimHayJson(`${baseUrl}/api/movie/filterV2?q=${encodedKw}&page=${safePage}&limit=16`);
+    if (v2Res.ok) {
+        const rawArr = Array.isArray(v2Res.data?.result?.items)
+            ? v2Res.data.result.items
+            : (Array.isArray(v2Res.data?.result) ? v2Res.data.result : []);
+        const items = rawArr.map(normalizeRoPhimItem).filter(Boolean);
+        if (items.length > 0) return items;
+    }
+
+    // 2. Fallback OPhim /v1/api/tim-kiem -> /tim-kiem
+    let res = await fetchPhimHayJson(`${baseUrl}/v1/api/tim-kiem?keyword=${encodedKw}&page=${safePage}`);
+    if (!res.ok && res.notFound) {
+        res = await fetchPhimHayJson(`${baseUrl}/tim-kiem?keyword=${encodedKw}&page=${safePage}`);
+    }
+
+    if (res.ok && res.data) {
+        const cdnDomain = res.data.pathImage || res.data.data?.APP_DOMAIN_CDN_IMAGE || DEFAULT_PHIMHAY_CDN;
+        const rawItems =
+            (Array.isArray(res.data.data?.items) && res.data.data.items) ||
+            (Array.isArray(res.data.items) && res.data.items) ||
+            [];
+        return rawItems.map((it) => normalizeOphimListItem(it, cdnDomain)).filter(Boolean);
+    }
+
+    // 3. Fallback cuối: lọc client trên trang mới nhất
+    const newest = await fetchPhimHayNewest(1);
+    const kwNorm = stripVietnameseTones(cleanKw);
+    if (!kwNorm || newest.items.length === 0) return [];
+    return newest.items.filter((it) => {
+        const hay = stripVietnameseTones(`${it.name} ${it.origin_name || ""} ${it.slug || ""}`);
+        return hay.includes(kwNorm);
+    });
+}
+
+async function resolvePublicIdFromSlug(slugOrId) {
+    const clean = String(slugOrId || "").replace(/^phimhay_/, "").trim();
+    if (!clean) return "";
+    if (slugToPublicIdCache.has(clean)) return slugToPublicIdCache.get(clean);
+    return clean;
+}
+
+/**
+ * Lấy chi tiết phim + tập phim từ api.phimhay.lat (hỗ trợ cả Live RoPhim API lẫn OPhim CMS)
+ */
+async function fetchPhimHayDetail(idOrSlug) {
+    const cleanKey = String(idOrSlug || "").replace(/^phimhay_/, "").trim();
+    if (!cleanKey) return null;
+
+    const cached = detailCache.get(cleanKey);
+    if (cached && (Date.now() - cached.fetchedAt) < DETAIL_CACHE_TTL_MS) {
+        return cached.payload;
+    }
+
+    const baseUrl = getPhimHayBaseUrl();
+    const candidateId = await resolvePublicIdFromSlug(cleanKey);
+
+    // 1. Live /api/movie/detail/{id} + /api/movie/seasons?mId={id}
+    const detRes = await fetchPhimHayJson(`${baseUrl}/api/movie/detail/${encodeURIComponent(candidateId)}`);
+    if (detRes.ok && detRes.data?.result && (detRes.data.result.title || detRes.data.result.name)) {
+        const rawMovie = detRes.data.result;
+        const mId = String(rawMovie.public_id || rawMovie._id || candidateId);
+        if (rawMovie.slug) slugToPublicIdCache.set(rawMovie.slug, mId);
+
+        const seasonsRes = await fetchPhimHayJson(`${baseUrl}/api/movie/seasons?mId=${encodeURIComponent(mId)}`);
+        const seasons = Array.isArray(seasonsRes.data?.result) ? seasonsRes.data.result : [];
+        const firstSeason = seasons[0] || null;
+        let fullEpisodes = [];
+        if (firstSeason && (firstSeason._id || firstSeason.id)) {
+            const sId = firstSeason._id || firstSeason.id;
+            const epsRes = await fetchPhimHayJson(`${baseUrl}/api/movie/season/episodes?sId=${encodeURIComponent(sId)}&type=1`);
+            if (epsRes.ok && Array.isArray(epsRes.data?.result)) {
+                fullEpisodes = epsRes.data.result;
+            }
+        }
+
+        const payload = {
+            format: "rophim",
+            movie: rawMovie,
+            seasons,
+            episodes: fullEpisodes,
+            cdnDomain: DEFAULT_PHIMHAY_CDN
+        };
+        detailCache.set(cleanKey, { fetchedAt: Date.now(), payload });
+        detailCache.set(mId, { fetchedAt: Date.now(), payload });
+        return payload;
+    }
+
+    // 2. Fallback chuẩn OPhim/KKPhim kép (/phim/{slug} -> /v1/api/phim/{slug})
+    let res = await fetchPhimHayJson(`${baseUrl}/phim/${encodeURIComponent(cleanKey)}`);
+    if (!res.ok && res.notFound) {
+        res = await fetchPhimHayJson(`${baseUrl}/v1/api/phim/${encodeURIComponent(cleanKey)}`);
+    }
+
+    if (!res.ok || !res.data) return null;
+
+    const movie = res.data.movie || res.data.data?.item || null;
+    if (!movie || !movie.name) return null;
+
+    const episodes = Array.isArray(res.data.episodes)
+        ? res.data.episodes
+        : (Array.isArray(movie.episodes) ? movie.episodes : []);
+    const cdnDomain = res.data.pathImage || res.data.data?.APP_DOMAIN_CDN_IMAGE || DEFAULT_PHIMHAY_CDN;
+
+    const payload = { format: "ophim", movie, episodes, cdnDomain };
+    detailCache.set(cleanKey, { fetchedAt: Date.now(), payload });
+    return payload;
+}
+
+/**
+ * Trích xuất toàn bộ luồng phát từ detailPayload (cả link_m3u8 trực tiếp và link_embed dự phòng)
+ */
+function extractPhimHayStreams(detailPayload, targetEpisode = null) {
+    if (!detailPayload || !detailPayload.movie) return [];
+
+    const streams = [];
+    const seenUrls = new Set();
+
+    // FORMAT A: Live api.phimhay.lat/api/movie/season/episodes (RoPhim schema)
+    if (detailPayload.format === "rophim") {
+        const movie = detailPayload.movie;
+        const movieQuality = movie.quality || "FHD";
+        const epList = Array.isArray(detailPayload.episodes) ? detailPayload.episodes : [];
+        if (epList.length === 0) return [];
+
+        let chosenEp = null;
+        if (targetEpisode == null) {
+            chosenEp = epList[0];
+        } else {
+            const targetNum = parseInt(String(targetEpisode), 10);
+            chosenEp =
+                epList.find((ep) => Number(ep.episode_number || ep.episode_no) === targetNum) ||
+                epList.find((ep, idx) => parseEpisodeNum(ep.name || ep.title, idx) === targetNum) ||
+                (epList.length === 1 && targetNum === 1 ? epList[0] : null);
+        }
+        if (!chosenEp) return [];
+
+        const epLabel = chosenEp.episode_number ? `Tập ${chosenEp.episode_number}` : (chosenEp.name || "Full");
+        const versions = Array.isArray(chosenEp.versions) ? chosenEp.versions : [];
+
+        versions.forEach((ver) => {
+            if (!ver || typeof ver !== "object") return;
+            const { audioLabel, isTm } = classifyPhimHayAudio(ver.name || "", "", ver.type || ver.version);
+            const verStreams = Array.isArray(ver.streams) ? ver.streams : [];
+            const verSubs = Array.isArray(ver.subtitles) ? ver.subtitles : [];
+
+            verStreams.forEach((st, idx) => {
+                const rawUrl = String(st?.url || st?.path || "").trim();
+                if (!rawUrl || !/^https?:\/\//i.test(rawUrl) || seenUrls.has(rawUrl)) return;
+                seenUrls.add(rawUrl);
+
+                const isM3u8 = /\.m3u8(\?|$)/i.test(rawUrl) && String(st?.quality || "").toLowerCase() !== "embed" && !rawUrl.includes("player.phimapi.com/player/?url=");
+                const isDirectMp4 = /\.(mp4|mkv|webm)(\?|$)/i.test(rawUrl);
+                const label = String(st?.label || `SV${idx + 1}`).trim();
+
+                if (isM3u8 || isDirectMp4) {
+                    streams.push({
+                        name: `[PhimHay Fast] ${audioLabel} • ${label}`,
+                        title: `[${audioLabel}] [${movieQuality}] ${label} • ${epLabel} (HLS Trực Tiếp)`,
+                        url: rawUrl,
+                        isVietnamese: true,
+                        isDirect: true,
+                        isM3u8,
+                        isTm,
+                        isVietsub: !isTm,
+                        sourceProvider: "PhimHay",
+                        audioLabel,
+                        qualityLabel: movieQuality,
+                        ...(verSubs.length > 0 ? { subtitles: verSubs } : {})
+                    });
+                } else {
+                    streams.push({
+                        name: `[PhimHay Embed] ${audioLabel} • ${label}`,
+                        title: `[${audioLabel}] [${movieQuality}] ${label} • ${epLabel} (Dự Phòng Embed)`,
+                        externalUrl: rawUrl,
+                        embedUrl: rawUrl,
+                        isVietnamese: true,
+                        isEmbed: true,
+                        isTm,
+                        isVietsub: !isTm,
+                        sourceProvider: "PhimHay",
+                        audioLabel,
+                        qualityLabel: movieQuality
+                    });
+                }
+            });
+        });
+
+        // Fallback nếu chosenEp chỉ có source_url trực tiếp
+        if (streams.length === 0 && typeof chosenEp.source_url === "string" && /^https?:\/\//i.test(chosenEp.source_url)) {
+            const rawUrl = chosenEp.source_url.trim();
+            seenUrls.add(rawUrl);
+            streams.push({
+                name: `[PhimHay Fast] Vietsub`,
+                title: `[Vietsub] [${movieQuality}] ${epLabel} (HLS Trực Tiếp)`,
+                url: rawUrl,
+                isVietnamese: true,
+                isDirect: true,
+                isM3u8: /\.m3u8/i.test(rawUrl),
+                isTm: false,
+                isVietsub: true,
+                sourceProvider: "PhimHay",
+                audioLabel: "Vietsub",
+                qualityLabel: movieQuality
+            });
+        }
+
+        streams.sort((a, b) => {
+            const score = (x) => (x.isM3u8 ? 100 : (x.isDirect ? 80 : 10)) + (x.isTm ? 5 : 0);
+            return score(b) - score(a);
+        });
+        return streams;
+    }
+
+    // FORMAT B: Chuẩn OPhim / KKPhim CMS (episodes[].server_data[])
+    const { movie, episodes = [] } = detailPayload;
+    const movieQuality = movie.quality || "FHD";
+    const movieLang = movie.lang || "Vietsub";
+
+    episodes.forEach((server, serverIdx) => {
+        if (!server || typeof server !== "object") return;
+        const serverName = String(server.server_name || `Server #${serverIdx + 1}`).trim();
+        const epList = Array.isArray(server.server_data)
+            ? server.server_data
+            : (Array.isArray(server.items) ? server.items : []);
+        if (epList.length === 0) return;
+
+        let chosenEp = null;
+        if (targetEpisode == null) {
+            chosenEp = epList[0];
+        } else {
+            const targetNum = parseInt(String(targetEpisode), 10);
+            chosenEp =
+                epList.find((ep, idx) => parseEpisodeNum(ep.name || ep.slug, idx) === targetNum) ||
+                epList.find((ep) => String(ep.slug || "").toLowerCase() === `tap-${targetNum}` || String(ep.name || "").trim() === String(targetNum)) ||
+                (epList.length === 1 && targetNum === 1 ? epList[0] : null);
+        }
+        if (!chosenEp) return;
+
+        const { audioLabel, isTm } = classifyPhimHayAudio(serverName, movieLang);
+        const epLabel = chosenEp.name ? `Tập ${String(chosenEp.name).replace(/^tập\s*/i, "")}` : "Full";
+        const m3u8Url = typeof chosenEp.link_m3u8 === "string" ? chosenEp.link_m3u8.trim() : "";
+        const embedUrl = typeof chosenEp.link_embed === "string" ? chosenEp.link_embed.trim() : "";
+
+        if (m3u8Url && /^https?:\/\//i.test(m3u8Url) && !seenUrls.has(m3u8Url)) {
+            seenUrls.add(m3u8Url);
+            streams.push({
+                name: `[PhimHay Fast] ${audioLabel}`,
+                title: `[${audioLabel}] [${movieQuality}] ${serverName} • ${epLabel} (HLS Trực Tiếp)`,
+                url: m3u8Url,
+                isVietnamese: true,
+                isDirect: true,
+                isM3u8: true,
+                isTm,
+                isVietsub: !isTm,
+                sourceProvider: "PhimHay",
+                audioLabel,
+                qualityLabel: movieQuality
+            });
+        }
+
+        if (embedUrl && /^https?:\/\//i.test(embedUrl) && !seenUrls.has(embedUrl)) {
+            seenUrls.add(embedUrl);
+            streams.push({
+                name: `[PhimHay Embed] ${audioLabel}`,
+                title: `[${audioLabel}] [${movieQuality}] ${serverName} • ${epLabel} (Dự Phòng Embed)`,
+                externalUrl: embedUrl,
+                embedUrl,
+                isVietnamese: true,
+                isEmbed: true,
+                isTm,
+                isVietsub: !isTm,
+                sourceProvider: "PhimHay",
+                audioLabel,
+                qualityLabel: movieQuality
+            });
+        }
+    });
+
+    streams.sort((a, b) => {
+        const score = (x) => (x.isM3u8 ? 100 : 10) + (x.isTm ? 5 : 0);
+        return score(b) - score(a);
+    });
+    return streams;
+}
+
+/**
+ * Chuẩn hóa metadata chi tiết phim cho route /meta/:type/phimhay_{id}
+ */
+async function fetchPhimHayMeta(idOrSlug) {
+    const cleanKey = String(idOrSlug || "").replace(/^phimhay_/, "").trim();
+    const detail = await fetchPhimHayDetail(cleanKey);
+    if (!detail || !detail.movie) return null;
+
+    const normalizeNameArray = (val) => {
+        if (!val) return [];
+        const raw = Array.isArray(val) ? val : String(val).split(/[,;]/);
+        return Array.from(new Set(
+            raw.map((x) => (typeof x === "object" && x ? x.name || x.title || "" : String(x || "")).trim())
+               .filter((s) => s.length >= 2 && !/đang cập nhật/i.test(s))
+        )).slice(0, 14);
+    };
+
+    if (detail.format === "rophim") {
+        const m = detail.movie;
+        const rawEps = Array.isArray(detail.episodes) ? detail.episodes : [];
+        const isSeries = Number(m.type) === 2 || rawEps.length > 1;
+        const mId = String(m.public_id || m._id || cleanKey);
+        const rawId = `phimhay_${mId}`;
+        const { poster, background } = extractRoPhimImages(m);
+        const desc = String(m.description || m.overview || "").replace(/<[^>]*>?/gm, "").trim();
+
+        const metaObj = {
+            id: rawId,
+            type: isSeries ? "series" : "movie",
+            name: m.title || m.name,
+            originName: m.english_title || m.original_title || "",
+            poster,
+            background,
+            description: desc,
+            releaseInfo: m.year ? String(m.year) : "",
+            genres: normalizeNameArray(m.genres).length > 0 ? normalizeNameArray(m.genres) : ["Phim"],
+            actors: normalizeNameArray(m.casts),
+            directors: normalizeNameArray(m.directors),
+            trailerUrl: m.trailer_url || "",
+            duration: m.runtime ? `${m.runtime} phút` : "",
+            episodeCurrent: m.episode_current || (rawEps.length > 1 ? `Tập ${rawEps.length}` : "FULL"),
+            country: normalizeNameArray(m.countries),
+            tmdbVote: Number(m.imdb_rating || m.imdb_score) > 0 ? Number(m.imdb_rating || m.imdb_score).toFixed(1) : undefined
+        };
+
+        if (isSeries && rawEps.length > 0) {
+            metaObj.videos = rawEps.map((ep, idx) => {
+                const epNum = Number(ep.episode_number || ep.episode_no) || (idx + 1);
+                return {
+                    id: `${rawId}:1:${epNum}`,
+                    title: ep.name && !/^episode\s+\d+$/i.test(ep.name) ? ep.name : `Tập ${epNum}`,
+                    season: Number(ep.season_number) || 1,
+                    episode: epNum,
+                    released: new Date(parseInt(m.year, 10) || 2026, 0, 1).toISOString()
+                };
+            });
+        } else {
+            metaObj.behaviorHints = { defaultVideoId: rawId };
+        }
+        return metaObj;
+    }
+
+    // Format OPhim fallback
+    const { movie, episodes, cdnDomain } = detail;
+    const rawEps = episodes?.[0]?.server_data || episodes?.[0]?.items || [];
+    const isSeries = movie.type === "series" || rawEps.length > 1;
+    const rawId = `phimhay_${movie.slug || cleanKey}`;
+
+    const metaObj = {
+        id: rawId,
+        type: isSeries ? "series" : "movie",
+        name: movie.name,
+        originName: movie.origin_name || movie.original_name || "",
+        poster: resolvePhimHayImage(movie.poster_url || movie.thumb_url, cdnDomain, false),
+        background: resolvePhimHayImage(movie.thumb_url || movie.poster_url, cdnDomain, true),
+        description: movie.content ? String(movie.content).replace(/<[^>]*>?/gm, "") : (movie.description || ""),
+        releaseInfo: movie.year ? String(movie.year) : "",
+        genres: normalizeNameArray(movie.category).length > 0 ? normalizeNameArray(movie.category) : ["Phim"],
+        actors: normalizeNameArray(movie.actor || movie.casts),
+        directors: normalizeNameArray(movie.director),
+        trailerUrl: movie.trailer_url || "",
+        duration: movie.time || "",
+        episodeCurrent: movie.episode_current || "",
+        country: normalizeNameArray(movie.country),
+        tmdbVote: movie.tmdb?.vote_average ? Number(movie.tmdb.vote_average).toFixed(1) : undefined
+    };
+
+    if (isSeries && rawEps.length > 0) {
+        metaObj.videos = rawEps.map((ep, idx) => {
+            const epNum = parseEpisodeNum(ep.name || ep.slug, idx);
+            return {
+                id: `${rawId}:1:${epNum}`,
+                title: ep.name ? (/^tập/i.test(ep.name) ? ep.name : `Tập ${ep.name}`) : `Tập ${epNum}`,
+                season: 1,
+                episode: epNum,
+                released: new Date(parseInt(movie.year, 10) || 2026, 0, 1).toISOString()
+            };
+        });
+    } else {
+        metaObj.behaviorHints = { defaultVideoId: rawId };
+    }
+    return metaObj;
+}
+
+/**
+ * Lấy luồng phát trực tiếp theo public_id hoặc slug
+ */
+async function fetchPhimHay(idOrSlug, targetEpisode = null) {
+    const detail = await fetchPhimHayDetail(idOrSlug);
+    if (!detail) return { movie: null, streams: [] };
+    const m = detail.movie;
+    const normalizedMovie = detail.format === "rophim"
+        ? {
+            name: m.title || m.name,
+            origin_name: m.english_title || m.original_title || "",
+            original_name: m.original_title || m.english_title || "",
+            year: m.year,
+            slug: m.slug,
+            imdb_id: m.imdb_id || ""
+        }
+        : m;
+    return {
+        movie: normalizedMovie,
+        streams: extractPhimHayStreams(detail, targetEpisode)
+    };
+}
+
+function isCompatiblePhimHayMatch(item, title, originTitle, targetYear) {
+    if (!item || !(item.publicId || item.slug)) return false;
+    const tgtYr = parseInt(String(targetYear || "").slice(0, 4), 10);
+    const itYr = parseInt(String(item.year || "").slice(0, 4), 10);
+    if (tgtYr && itYr && Math.abs(tgtYr - itYr) > 1) return false;
+
+    const candNames = [item.name, item.origin_name, item.originName].map(stripVietnameseTones).filter(Boolean);
+    const targetNames = [title, originTitle].map(stripVietnameseTones).filter((x) => x.length >= 2);
+    for (const tn of targetNames) {
+        if (candNames.some((cn) => cn === tn || (cn.includes(tn) && tn.length >= 5) || (tn.includes(cn) && cn.length >= 5))) {
+            return true;
+        }
+    }
+    return false;
+}
+
+/**
+ * Quét đa chiều PhimHay theo tên phim (song song slug/publicId + tìm kiếm từ khóa filterV2?q=)
+ */
+async function fetchPhimHayStreamsByTitle(title, originTitle = "", year = null, targetEpisode = null) {
+    const queries = Array.from(new Set([title, originTitle].map((s) => String(s || "").trim()).filter((s) => s.length >= 2))).slice(0, 2);
+    if (queries.length === 0) return [];
+
+    const settled = await Promise.allSettled(
+        queries.map((q) => searchPhimHay(q, 1))
+    );
+
+    const matchedIds = new Set();
+    settled.forEach((r) => {
+        if (r.status !== "fulfilled" || !Array.isArray(r.value)) return;
+        r.value
+            .filter((it) => isCompatiblePhimHayMatch(it, title, originTitle, year))
+            .slice(0, 2)
+            .forEach((it) => matchedIds.add(it.publicId || it.slug));
+    });
+
+    if (matchedIds.size === 0) return [];
+
+    const streamResults = await Promise.allSettled(
+        Array.from(matchedIds).map((id) => fetchPhimHay(id, targetEpisode))
+    );
+
+    const streams = [];
+    const seenUrls = new Set();
+    streamResults.forEach((r) => {
+        if (r.status !== "fulfilled" || !Array.isArray(r.value?.streams)) return;
+        r.value.streams.forEach((st) => {
+            const key = st?.url || st?.externalUrl || st?.embedUrl || "";
+            if (!key || seenUrls.has(key)) return;
+            seenUrls.add(key);
+            streams.push(st);
+        });
+    });
+
+    streams.sort((a, b) => {
+        const score = (x) => (x.isM3u8 ? 100 : (x.isDirect ? 80 : 10)) + (x.isTm ? 5 : 0);
+        return score(b) - score(a);
+    });
+    return streams;
+}
+
+module.exports = {
+    DEFAULT_PHIMHAY_BASE,
+    DEFAULT_PHIMHAY_CDN,
+    REQUEST_TIMEOUT_MS,
+    getPhimHayBaseUrl,
+    resolvePhimHayImage,
+    classifyPhimHayAudio,
+    fetchPhimHayNewest,
+    fetchPhimHayDetail,
+    searchPhimHay,
+    extractPhimHayStreams,
+    fetchPhimHayMeta,
+    fetchPhimHay,
+    fetchPhimHayStreamsByTitle
+};

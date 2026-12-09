@@ -21,7 +21,7 @@ export default function AIAssistant() {
       id: '1',
       role: 'assistant',
       content:
-        'Xin chào! Mình là **Trợ lý AI LPhim** 🤖✨. Mình có thể giúp bạn gợi ý phim theo tâm trạng, thể loại, tìm kiếm diễn viên, review cốt truyện hoặc tiếp nhận báo lỗi & góp ý cho web.',
+        'Xin chào! Mình là **Trợ lý AI Núi Phim** 🤖✨. Mình có thể giúp bạn gợi ý phim theo tâm trạng, thể loại, tìm kiếm diễn viên, review cốt truyện hoặc tiếp nhận báo lỗi & góp ý cho web.',
     },
   ]);
   const [isLoading, setIsLoading] = useState(false);
@@ -127,7 +127,7 @@ export default function AIAssistant() {
             id: (Date.now() + 1).toString(),
             role: 'assistant',
             content:
-              'Cảm ơn bạn đã gửi ý kiến đóng góp cho LPhim! ❤️ Ý kiến của bạn đã được chuyển tới ban quản trị LPhim để xem xét và hoàn thiện trang web sớm nhất.',
+              'Cảm ơn bạn đã gửi ý kiến đóng góp cho Núi Phim! ❤️ Ý kiến của bạn đã được chuyển tới ban quản trị Núi Phim để xem xét và hoàn thiện trang web sớm nhất.',
           },
         ]);
       }, 500);
@@ -211,8 +211,8 @@ export default function AIAssistant() {
         className="ai-bubble"
         id="ai-bubble"
         type="button"
-        title="Trợ lý AI LPhim"
-        aria-label="Mở Trợ lý AI LPhim"
+        title="Trợ lý AI Núi Phim"
+        aria-label="Mở Trợ lý AI Núi Phim"
         onClick={() => {
           setIsOpen(!isOpen);
           if (!isOpen) setTimeout(() => inputRef.current?.focus(), 150);
@@ -234,7 +234,7 @@ export default function AIAssistant() {
             <i className="fas fa-robot" style={{ color: 'var(--red, #e50914)' }}></i>
             <div>
               <h4 className="ai-panel__title" style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
-                Trợ lý AI LPhim
+                Trợ lý AI Núi Phim
                 {geminiKey && (
                   <span
                     style={{
