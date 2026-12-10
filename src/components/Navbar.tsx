@@ -6,6 +6,9 @@ import { usePathname, useRouter } from 'next/navigation';
 import { MovieItem } from '@/types/movie';
 import { getImageUrl, searchMovies } from '@/lib/api';
 import { useAuth } from '@/context/AuthContext';
+import { PRIVATE_VAULT_CONFIG } from '@/config/privateVaultSources';
+
+const VAULT_SESSION_KEY = 'nuiphim_private_vault_unlocked';
 
 const GENRES = [
   { name: 'Hành Động', slug: 'hanh-dong' },
@@ -69,10 +72,65 @@ export default function Navbar() {
   const [mobileGenreOpen, setMobileGenreOpen] = useState(false);
   const [mobileCountryOpen, setMobileCountryOpen] = useState(false);
   const [mobileYearOpen, setMobileYearOpen] = useState(false);
+  const [vaultUnlocked, setVaultUnlocked] = useState(false);
 
   const searchContainerRef = useRef<HTMLDivElement>(null);
   const userMenuRef = useRef<HTMLDivElement>(null);
   const searchInputRef = useRef<HTMLInputElement>(null);
+  const logoTapCountRef = useRef<number>(0);
+  const logoLastTapAtRef = useRef<number>(0);
+
+  // Sync Private Vault session unlock state (hidden completely until unlocked via 7 logo clicks)
+  useEffect(() => {
+    const syncVault = () => {
+      try {
+        setVaultUnlocked(window.sessionStorage.getItem(VAULT_SESSION_KEY) === '1');
+      } catch {
+        setVaultUnlocked(false);
+      }
+    };
+    syncVault();
+    const onVaultEvent = (e: Event) => {
+      const detail = (e as CustomEvent<{ unlocked?: boolean }>).detail;
+      if (typeof detail?.unlocked === 'boolean') setVaultUnlocked(detail.unlocked);
+      else syncVault();
+    };
+    window.addEventListener('private-vault-state', onVaultEvent);
+    return () => window.removeEventListener('private-vault-state', onVaultEvent);
+  }, []);
+
+  const handleLogoSecretClick = (e: React.MouseEvent<HTMLAnchorElement>, closeMobile = false) => {
+    const now = Date.now();
+    const tapWindow = Number(PRIVATE_VAULT_CONFIG?.tapWindowMs) || 3500;
+    const needed = Number(PRIVATE_VAULT_CONFIG?.unlockClicks) || 7;
+
+    if (now - logoLastTapAtRef.current > tapWindow) {
+      logoTapCountRef.current = 1;
+    } else {
+      logoTapCountRef.current += 1;
+    }
+    logoLastTapAtRef.current = now;
+
+    if (logoTapCountRef.current >= needed) {
+      e.preventDefault();
+      logoTapCountRef.current = 0;
+      try {
+        window.sessionStorage.setItem(VAULT_SESSION_KEY, '1');
+      } catch {}
+      setVaultUnlocked(true);
+      window.dispatchEvent(new CustomEvent('private-vault-state', { detail: { unlocked: true } }));
+      if (closeMobile) setIsMobileMenuOpen(false);
+      router.push('/kho-rieng-tu');
+      return;
+    }
+
+    // On homepage, prevent redundant reload during rapid tapping while keeping normal navigation from subpages
+    if (pathname === '/') {
+      e.preventDefault();
+    } else if (closeMobile) {
+      setIsMobileMenuOpen(false);
+    }
+  };
 
   useEffect(() => {
     setIsMobileMenuOpen(false);
@@ -176,7 +234,13 @@ export default function Navbar() {
             <i className="fas fa-bars"></i>
           </button>
 
-          <Link href="/" prefetch={true} className="fp-nav__logo" id="nav-logo">
+          <Link
+            href="/"
+            prefetch={true}
+            className="fp-nav__logo"
+            id="nav-logo"
+            onClick={(e) => handleLogoSecretClick(e, false)}
+          >
             <span className="fp-nav__logo-badge">
               <i className="fas fa-mountain"></i>
             </span>
@@ -283,13 +347,45 @@ export default function Navbar() {
 
           <li>
             <Link
-              href="/danh-sach/phim-vietsub"
+              href="/live-bong"
               prefetch={false}
-              className={`fp-nav__link ${pathname === '/danh-sach/phim-vietsub' ? 'active' : ''}`}
+              className={`fp-nav__link ${pathname === '/live-bong' ? 'active' : ''}`}
+              style={{
+                display: 'inline-flex',
+                alignItems: 'center',
+                gap: 6,
+                color: pathname === '/live-bong' ? '#38d9f5' : '#f8fafc',
+              }}
             >
-              Vietsub
+              <span
+                aria-hidden="true"
+                style={{
+                  width: 7,
+                  height: 7,
+                  borderRadius: '50%',
+                  background: '#ff3b4e',
+                  boxShadow: '0 0 8px rgba(255, 59, 78, 0.85)',
+                  display: 'inline-block',
+                  flexShrink: 0,
+                }}
+              />
+              Live Bóng
             </Link>
           </li>
+
+          {vaultUnlocked && (
+            <li>
+              <Link
+                href="/kho-rieng-tu"
+                prefetch={false}
+                className={`fp-nav__link ${pathname === '/kho-rieng-tu' ? 'active' : ''}`}
+                style={{ color: '#d8b4fe' }}
+              >
+                <i className="fas fa-lock" style={{ marginRight: 5, fontSize: '0.72rem' }}></i>
+                Kho riêng tư
+              </Link>
+            </li>
+          )}
         </ul>
 
         {/* RIGHT: Pill Search (⌘K) + Notification + Account/Login */}
@@ -501,7 +597,7 @@ export default function Navbar() {
             >
               <Link
                 href="/"
-                onClick={() => setIsMobileMenuOpen(false)}
+                onClick={(e) => handleLogoSecretClick(e, true)}
                 className="fp-nav__logo"
               >
                 <span className="fp-nav__logo-badge">
@@ -548,9 +644,27 @@ export default function Navbar() {
               <Link href="/danh-sach/phim-vietsub" prefetch={false} className={`sidebar__link ${pathname === '/danh-sach/phim-vietsub' ? 'active' : ''}`}>
                 <i className="fas fa-closed-captioning"></i> Phim Phụ Đề (Vietsub)
               </Link>
+              <Link
+                href="/live-bong"
+                prefetch={false}
+                className={`sidebar__link ${pathname === '/live-bong' ? 'active' : ''}`}
+                style={{ color: pathname === '/live-bong' ? '#38d9f5' : '#fca5a5' }}
+              >
+                <i className="fas fa-futbol"></i> Live Bóng
+              </Link>
               <Link href="/danh-sach-cua-toi" prefetch={false} className={`sidebar__link ${pathname === '/danh-sach-cua-toi' ? 'active' : ''}`}>
                 <i className="fas fa-bookmark"></i> Tủ Phim & Lịch Sử
               </Link>
+              {vaultUnlocked && (
+                <Link
+                  href="/kho-rieng-tu"
+                  prefetch={false}
+                  className={`sidebar__link ${pathname === '/kho-rieng-tu' ? 'active' : ''}`}
+                  style={{ color: '#d8b4fe' }}
+                >
+                  <i className="fas fa-user-shield"></i> Kho Phim Riêng Tư
+                </Link>
+              )}
               {!user && (
                 <Link href="/dang-nhap" prefetch={false} className={`sidebar__link ${pathname === '/dang-nhap' ? 'active' : ''}`}>
                   <i className="fas fa-right-to-bracket"></i> Đăng nhập / Đăng ký

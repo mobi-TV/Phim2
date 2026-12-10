@@ -22,12 +22,14 @@ export interface HarvestedSubtitleCandidate {
   viRatio: number;
   cueCount: number;
   durationSpanSec: number;
+  lastCueSec?: number;
   matchScore: number;
   sampleLine: string;
   vtt: string;
   cues: SubtitleCue[];
   isVnDirect?: boolean;
   exactImdb?: boolean;
+  episodeVerified?: boolean;
   downloads?: number;
 }
 
@@ -155,34 +157,115 @@ export function parseVttCues(vttContent: string): SubtitleCue[] {
   return cues;
 }
 
-function matchesEpisodeInFilename(fileName: string, targetEpisode?: number | null): boolean {
+const SPAM_CUE_RE =
+  /(?:https?:\/\/|www\.|subscene\.com|opensubtitles\.org|opensubtitles\.com|subf2m\.co|yifysubtitles|addic7ed\.com|synced\s*(?:&|and)\s*corrected\s*by|subtitles?\s*by|phimmoi|motchill|rophim|hieugaphim\.fun)/i;
+
+function cleanAndSortCues(rawCues: SubtitleCue[]): SubtitleCue[] {
+  if (!rawCues || rawCues.length === 0) return [];
+  const filtered = rawCues.filter((c) => {
+    if (!c.text || c.endSec <= c.startSec) return false;
+    // Strip sponsor/watermark spam cues (especially common in first 25s or last 15s)
+    if (SPAM_CUE_RE.test(c.text) && c.text.length < 140) return false;
+    return true;
+  });
+  filtered.sort((a, b) => a.startSec - b.startSec || a.endSec - b.endSec);
+
+  // Merge exact duplicate timestamps and eliminate overlapping cue ranges for crisp binary search
+  const normalized: SubtitleCue[] = [];
+  for (const cue of filtered) {
+    const prev = normalized[normalized.length - 1];
+    if (prev) {
+      if (Math.abs(prev.startSec - cue.startSec) < 0.08) {
+        if (!prev.text.includes(cue.text)) {
+          prev.text = `${prev.text}\n${cue.text}`;
+        }
+        prev.endSec = Math.max(prev.endSec, cue.endSec);
+        continue;
+      }
+      if (prev.endSec > cue.startSec) {
+        prev.endSec = Math.max(prev.startSec + 0.1, +(cue.startSec - 0.02).toFixed(3));
+      }
+    }
+    normalized.push({ ...cue });
+  }
+  return normalized;
+}
+
+/**
+ * Inspects a subtitle filename or release name for explicit Season / Episode markers.
+ * Returns { season, episode } when explicitly present, allowing strict anti-mismatch filtering.
+ */
+function parseExplicitEpisodeMarker(text: string): { season: number | null; episode: number | null } {
+  if (!text) return { season: null, episode: null };
+  const cleaned = text
+    .toLowerCase()
+    .replace(/\b(2160|1080|720|480|360)p?\b/g, ' ')
+    .replace(/\b(19\d{2}|20\d{2})\b/g, ' ')
+    .replace(/\bx26[45]\b|\bh26[45]\b|\b10bit\b/g, ' ');
+
+  // 1. S02E05 / S2.E5 / S02_E05
+  const sxe = cleaned.match(/\bs0*(\d{1,2})\s*[-_.\s]?e(?:p)?0*(\d{1,4})\b/);
+  if (sxe) {
+    return { season: parseInt(sxe[1], 10), episode: parseInt(sxe[2], 10) };
+  }
+  // 2. 2x05
+  const nxe = cleaned.match(/\b0*(\d{1,2})x0*(\d{1,4})\b/);
+  if (nxe) {
+    return { season: parseInt(nxe[1], 10), episode: parseInt(nxe[2], 10) };
+  }
+  // 3. Explicit Episode / Ep / Tập marker
+  const epOnly = cleaned.match(/(?:^|[\s._\-\[\(])(?:episode|ep|e|tap|tập)[\s._\-]*0*(\d{1,4})(?:[\s._\-\]\)]|\.|$)/);
+  const seasonOnly = cleaned.match(/(?:season|phan|phần|mua|mùa|s)[\s._\-]*0*(\d{1,2})\b/);
+  return {
+    season: seasonOnly ? parseInt(seasonOnly[1], 10) : null,
+    episode: epOnly ? parseInt(epOnly[1], 10) : null,
+  };
+}
+
+function evaluateSeriesEpisodeFit(
+  text: string,
+  targetSeason?: number | null,
+  targetEpisode?: number | null
+): 'exact' | 'conflict' | 'neutral' {
+  if (!targetEpisode || targetEpisode <= 0) return 'neutral';
+  const parsed = parseExplicitEpisodeMarker(text);
+  if (parsed.season !== null && targetSeason && parsed.season !== targetSeason) {
+    return 'conflict';
+  }
+  if (parsed.episode !== null) {
+    return parsed.episode === targetEpisode ? 'exact' : 'conflict';
+  }
+  return 'neutral';
+}
+
+function matchesEpisodeInFilename(fileName: string, targetEpisode?: number | null, targetSeason?: number | null): boolean {
   if (!targetEpisode || targetEpisode <= 0) return false;
+  const fit = evaluateSeriesEpisodeFit(fileName, targetSeason, targetEpisode);
+  if (fit === 'exact') return true;
+  if (fit === 'conflict') return false;
   const lower = fileName.toLowerCase();
   const epPad = String(targetEpisode).padStart(2, '0');
-  const patterns = [
-    new RegExp(`s\\d{1,2}e0*${targetEpisode}(?:\\D|$)`),
-    new RegExp(`(?:^|[\\s._\\-])e(?:p)?0*${targetEpisode}(?:[\\s._\\-]|\\.|$)`),
-    new RegExp(`(?:tap|tập)[\\s._\\-]*0*${targetEpisode}(?:\\D|$)`),
-    new RegExp(`\\b${epPad}\\b`),
-  ];
-  return patterns.some((re) => re.test(lower));
+  const bareMatch = new RegExp(`(?:^|[\\s._\\-])0*${epPad}(?:[\\s._\\-]|\\.srt$|\\.vtt$)`).test(lower);
+  return bareMatch;
 }
 
 /**
  * Pure-JS episode-aware ZIP extractor for `.srt`/`.vtt` files (used by YTS-Subs, YIFYSubtitles.ch, Subf2m & SubDL).
- * Enforces a strict 5MB decompression cap to prevent zip-bomb abuse.
+ * Enforces a strict 5MB decompression cap and NEVER silently returns Episode 1 from a multi-episode season pack when Episode N is requested.
  */
 export function extractSrtFromZip(
   buffer: Buffer,
-  targetEpisode?: number | null
-): { fileName: string; content: string } | null {
+  targetEpisode?: number | null,
+  targetSeason?: number | null
+): { fileName: string; content: string; episodeVerified?: boolean } | null {
   if (!buffer || buffer.length < 30) return null;
   const MAX_INFLATED_BYTES = 5 * 1024 * 1024;
   let offset = 0;
   let firstFallback: { fileName: string; content: string } | null = null;
+  let subtitleFileCount = 0;
   let entriesChecked = 0;
 
-  while (offset < buffer.length - 30 && entriesChecked < 120) {
+  while (offset < buffer.length - 30 && entriesChecked < 160) {
     if (buffer.readUInt32LE(offset) === 0x04034b50) {
       entriesChecked += 1;
       const compressionMethod = buffer.readUInt16LE(offset + 8);
@@ -202,6 +285,7 @@ export function extractSrtFromZip(
         !lowerName.startsWith('__macosx/') &&
         uncompressedSize <= MAX_INFLATED_BYTES
       ) {
+        subtitleFileCount += 1;
         const compressedData = buffer.subarray(dataStart, dataEnd);
         let content = '';
         try {
@@ -216,8 +300,8 @@ export function extractSrtFromZip(
           // try next entry
         }
         if (content) {
-          if (targetEpisode && matchesEpisodeInFilename(fileName, targetEpisode)) {
-            return { fileName, content };
+          if (targetEpisode && matchesEpisodeInFilename(fileName, targetEpisode, targetSeason)) {
+            return { fileName, content, episodeVerified: true };
           }
           if (!firstFallback) {
             firstFallback = { fileName, content };
@@ -230,6 +314,15 @@ export function extractSrtFromZip(
       offset = Math.max(offset + 1, dataEnd);
     } else {
       offset += 1;
+    }
+  }
+
+  // Strict Series Episode Guard:
+  // If ZIP had multiple episode files and NONE matched targetEpisode, reject instead of silently serving Episode 1!
+  if (targetEpisode && firstFallback) {
+    if (subtitleFileCount > 1) return null;
+    if (evaluateSeriesEpisodeFit(firstFallback.fileName, targetSeason, targetEpisode) === 'conflict') {
+      return null;
     }
   }
   return firstFallback;
@@ -342,6 +435,7 @@ function analyzeVttContent(cues: SubtitleCue[]) {
     actualLang: (verifiedVietnamese ? 'vi' : 'en') as 'vi' | 'en',
     viRatio: +viRatio.toFixed(2),
     durationSpanSec: Math.round(Math.max(0, lastCueSec - firstCueSec)),
+    lastCueSec: Math.round(lastCueSec),
     sampleLine,
   };
 }
@@ -354,7 +448,7 @@ function normalizeToValidVtt(rawText: string, offsetSec = 0) {
     text = convertSrtToVtt(text);
   }
   const finalVtt = offsetSec ? shiftVtt(text, offsetSec) : text;
-  const cues = parseVttCues(finalVtt);
+  const cues = cleanAndSortCues(parseVttCues(finalVtt));
   if (cues.length < 10) return null;
   const analysis = analyzeVttContent(cues);
   return { vtt: finalVtt, cues, cueCount: cues.length, ...analysis };
@@ -385,7 +479,8 @@ async function downloadSubtitleBufferToVtt(
   downloadUrl: string,
   offsetSec = 0,
   headers: Record<string, string> = {},
-  targetEpisode?: number | null
+  targetEpisode?: number | null,
+  targetSeason?: number | null
 ) {
   const resp = await fetchWithTimeout(downloadUrl, 4800, headers);
   if (!resp || !resp.ok) return null;
@@ -395,15 +490,19 @@ async function downloadSubtitleBufferToVtt(
     const buf = Buffer.from(arr);
 
     let text = '';
+    let zipEpisodeVerified = false;
     if (buf[0] === 0x1f && buf[1] === 0x8b) {
       text = zlib.gunzipSync(buf, { maxOutputLength: 5 * 1024 * 1024 }).toString('utf8');
     } else if (buf[0] === 0x50 && buf[1] === 0x4b) {
-      const extracted = extractSrtFromZip(buf, targetEpisode);
+      const extracted = extractSrtFromZip(buf, targetEpisode, targetSeason);
       text = extracted?.content || '';
+      zipEpisodeVerified = Boolean(extracted?.episodeVerified);
     } else {
       text = buf.toString('utf8');
     }
-    return normalizeToValidVtt(text, offsetSec);
+    const normalized = normalizeToValidVtt(text, offsetSec);
+    if (!normalized) return null;
+    return { ...normalized, zipEpisodeVerified };
   } catch {
     return null;
   }
@@ -513,10 +612,12 @@ async function fetchFilm4kDirectSubtitles(opts: {
     if (isSeries && Array.isArray(watch.episodes)) {
       const targetS = opts.season || 1;
       const targetE = opts.episode || 1;
+      // Strict per-episode lookup: NEVER fall back to episodes[0] when requesting episode > 1!
       const ep =
         watch.episodes.find((x: any) => (Number(x.season) || 1) === targetS && Number(x.episode) === targetE) ||
-        watch.episodes.find((x: any) => Number(x.episode) === targetE) ||
-        watch.episodes[0];
+        (targetS === 1 ? watch.episodes.find((x: any) => Number(x.episode) === targetE) : undefined) ||
+        (targetE === 1 && targetS === 1 ? watch.episodes[0] : undefined);
+      if (!ep) return [];
       const srcUrl = ep?.sources?.[0]?.url || '';
       masterPath = validateFiml4kPath(srcUrl);
     } else {
@@ -528,7 +629,7 @@ async function fetchFilm4kDirectSubtitles(opts: {
     if (!info || info.vttTracks.length === 0) return [];
 
     const out: Partial<HarvestedSubtitleCandidate>[] = [];
-    for (const tr of info.vttTracks.slice(0, 2)) {
+    for (const tr of info.vttTracks.slice(0, 4)) {
       const validVtt = validateFiml4kPath(tr.vttPath);
       if (!validVtt) continue;
       const parsed = await downloadSubtitleBufferToVtt(`${FIML4K_ORIGIN}${validVtt}`, 0, {
@@ -543,6 +644,7 @@ async function fetchFilm4kDirectSubtitles(opts: {
           releaseName: `${tr.name || 'Film4K'} (${resolvedSlug})`,
           isVnDirect: true,
           exactImdb: true,
+          episodeVerified: true,
           downloads: 2500,
         });
       }
@@ -605,6 +707,18 @@ async function fetchOpenSubtitlesRestCandidates(opts: {
       if (!Array.isArray(list) || list.length === 0) continue;
 
       const filtered = list.filter((item: any) => {
+        if (opts.type === 'series' && opts.episode) {
+          const itemEp = parseInt(String(item.SeriesEpisode || '0'), 10);
+          const itemSeason = parseInt(String(item.SeriesSeason || '0'), 10);
+          if (itemEp > 0 && itemEp !== opts.episode) return false;
+          if (opts.season && itemSeason > 0 && itemSeason !== opts.season) return false;
+          const relCheck = evaluateSeriesEpisodeFit(
+            `${item.SubFileName || ''} ${item.MovieReleaseName || ''}`,
+            opts.season,
+            opts.episode
+          );
+          if (relCheck === 'conflict') return false;
+        }
         if (entry.exactImdb || !cleanQ) return true;
         return computeTitleSimilarity(cleanQ, item.MovieName || item.MovieReleaseName || '') >= 0.45;
       });
@@ -619,19 +733,25 @@ async function fetchOpenSubtitlesRestCandidates(opts: {
         if (!dl || seenDl.has(dl)) continue;
         seenDl.add(dl);
 
-        const parsed = await downloadSubtitleBufferToVtt(dl, 0);
+        const parsed = await downloadSubtitleBufferToVtt(dl, 0, {}, opts.episode, opts.season);
         if (parsed) {
+          const itemEp = parseInt(String(item.SeriesEpisode || '0'), 10);
+          const relName = String(item.MovieReleaseName || item.SubFileName || item.MovieName || '')
+            .replace(/[\r\n<>]/g, ' ')
+            .trim()
+            .slice(0, 75);
+          const epVerified =
+            opts.type !== 'series' ||
+            (opts.episode ? itemEp === opts.episode || evaluateSeriesEpisodeFit(relName, opts.season, opts.episode) === 'exact' : true);
           results.push({
             ...parsed,
             lang: parsed.actualLang,
             source: entry.exactImdb
               ? `OpenSubtitles #${results.length + 1}`
               : `OpenSubtitles Title #${results.length + 1}`,
-            releaseName: String(item.MovieReleaseName || item.SubFileName || item.MovieName || '')
-              .replace(/[\r\n<>]/g, ' ')
-              .trim()
-              .slice(0, 75),
+            releaseName: relName,
             exactImdb: entry.exactImdb,
+            episodeVerified: epVerified,
             downloads: parseInt(item.SubDownloadsCnt || '0', 10) || 0,
           });
         }
@@ -674,7 +794,7 @@ async function fetchOpenSubtitlesV3Candidates(opts: {
     for (const sub of targetSubs.slice(0, opts.maxItems + 1)) {
       if (results.length >= opts.maxItems) break;
       if (!sub?.url) continue;
-      const parsed = await downloadSubtitleBufferToVtt(sub.url, 0);
+      const parsed = await downloadSubtitleBufferToVtt(sub.url, 0, {}, opts.episode, opts.season);
       if (parsed) {
         results.push({
           ...parsed,
@@ -682,6 +802,7 @@ async function fetchOpenSubtitlesV3Candidates(opts: {
           source: `OpenSubtitles v3 #${results.length + 1}`,
           releaseName: String(sub.id || 'OpenSubtitles v3').slice(0, 60),
           exactImdb: true,
+          episodeVerified: true,
           downloads: 600,
         });
       }
@@ -801,10 +922,16 @@ async function fetchHieuGaSubtitleCandidates(opts: {
 
     const viList: any[] = Array.isArray(data?.subtitlesByLang?.vi) ? data.subtitlesByLang.vi : [];
     const enList: any[] = Array.isArray(data?.subtitlesByLang?.en) ? data.subtitlesByLang.en : [];
-    const tracksToFetch = [...viList.slice(0, 3), ...(viList.length === 0 ? enList.slice(0, 2) : enList.slice(0, 1))];
+    // Always harvest both Vietnamese AND English tracks in parallel to power Bilingual (Việt - Anh) YouTube Captions!
+    const tracksToFetch = [...viList.slice(0, 3), ...enList.slice(0, 2)];
     if (tracksToFetch.length === 0) return [];
 
     const downloadOne = async (track: any, idx: number): Promise<Partial<HarvestedSubtitleCandidate> | null> => {
+      const relStr = String(track?.releaseName || track?.language || opts.title || 'Bản chuẩn Frame-perfect');
+      if (opts.episode && evaluateSeriesEpisodeFit(relStr, null, opts.episode) === 'conflict') {
+        return null;
+      }
+
       const directUrl = String(track?.id || track?.url || '').trim();
       const rawDl = String(track?.downloadUrl || '').trim();
       const proxyDl =
@@ -816,7 +943,7 @@ async function fetchHieuGaSubtitleCandidates(opts: {
         ? await downloadSubtitleBufferToVtt(directUrl, 0, {
             Referer: 'https://hieugaphim.fun/',
             'User-Agent': FIML4K_USER_AGENT,
-          })
+          }, opts.episode)
         : null;
 
       // Fallback to HieuGaPhim's own /api/subtitles/download endpoint if direct CDN VTT failed
@@ -828,10 +955,14 @@ async function fetchHieuGaSubtitleCandidates(opts: {
             try {
               const json = JSON.parse(text);
               const vttStr = String(json?.vtt || json?.content || json?.subtitle || '');
-              if (vttStr) parsed = normalizeToValidVtt(vttStr, 0);
+              if (vttStr) {
+                const norm = normalizeToValidVtt(vttStr, 0);
+                if (norm) parsed = { ...norm, zipEpisodeVerified: false };
+              }
             } catch {}
           } else {
-            parsed = normalizeToValidVtt(text, 0);
+            const norm = normalizeToValidVtt(text, 0);
+            if (norm) parsed = { ...norm, zipEpisodeVerified: false };
           }
         }
       }
@@ -847,11 +978,10 @@ async function fetchHieuGaSubtitleCandidates(opts: {
         ...parsed,
         lang: parsed.actualLang,
         source: `${originLabel}${idx > 0 ? ` #${idx + 1}` : ''}`,
-        releaseName: String(
-          track?.releaseName || track?.language || opts.title || 'Bản chuẩn Frame-perfect'
-        ).slice(0, 80),
+        releaseName: relStr.slice(0, 80),
         isVnDirect: true,
         exactImdb: isOfficial || true,
+        episodeVerified: isOfficial || evaluateSeriesEpisodeFit(relStr, null, opts.episode) === 'exact',
         downloads: isOfficial ? 99999 : Number(track?.downloads) || 5000,
       };
     };
@@ -952,9 +1082,12 @@ async function fetchSubf2mSubtitleCandidates(opts: {
       const snippet = listHtml.slice(Math.max(0, im.index - 500), Math.min(listHtml.length, im.index + 300));
       const liMatch = snippet.match(/<li>([^<]{3,110})<\/li>/i);
       const release = (liMatch?.[1] || '').replace(/[\r\n<>]/g, ' ').trim();
-      const epMatch = opts.type === 'series' && opts.episode
-        ? matchesEpisodeInFilename(release, opts.episode)
-        : false;
+      const fit =
+        opts.type === 'series' && opts.episode
+          ? evaluateSeriesEpisodeFit(release, opts.season, opts.episode)
+          : 'neutral';
+      if (fit === 'conflict') continue;
+      const epMatch = fit === 'exact' || (opts.type === 'series' && opts.episode ? matchesEpisodeInFilename(release, opts.episode, opts.season) : false);
       itemEntries.push({ detailPath, release, epMatch });
     }
 
@@ -985,7 +1118,8 @@ async function fetchSubf2mSubtitleCandidates(opts: {
           'User-Agent': FIML4K_USER_AGENT,
           Referer: detailUrl,
         },
-        opts.type === 'series' ? opts.episode : null
+        opts.type === 'series' ? opts.episode : null,
+        opts.type === 'series' ? opts.season : null
       );
       if (parsed) {
         results.push({
@@ -994,6 +1128,7 @@ async function fetchSubf2mSubtitleCandidates(opts: {
           source: `Subf2m #${results.length + 1}`,
           releaseName: (entry.release || bestSlugPath.split('/').pop() || 'Subf2m').slice(0, 75),
           exactImdb: false,
+          episodeVerified: opts.type !== 'series' || entry.epMatch || Boolean(parsed.zipEpisodeVerified),
           downloads: 750,
         });
       }
@@ -1107,6 +1242,14 @@ async function fetchSubtitleCatCandidates(opts: {
 
     for (const relPage of uniquePages) {
       if (results.length >= maxItems) break;
+      const cleanRelease = decodeURIComponent(relPage.split('/').pop() || 'SubtitleCat')
+        .replace(/\.html$/i, '')
+        .slice(0, 72);
+      if (opts.type === 'series' && opts.episode) {
+        const epFit = evaluateSeriesEpisodeFit(cleanRelease, opts.season, opts.episode);
+        if (epFit === 'conflict') continue;
+      }
+
       const pageUrl = `https://www.subtitlecat.com/${relPage}`;
       const pRes = await fetchWithTimeout(pageUrl, 3200, {
         'User-Agent': FIML4K_USER_AGENT,
@@ -1127,15 +1270,15 @@ async function fetchSubtitleCatCandidates(opts: {
         }
       );
       if (parsed && parsed.verifiedVietnamese) {
-        const cleanRelease = decodeURIComponent(relPage.split('/').pop() || 'SubtitleCat')
-          .replace(/\.html$/i, '')
-          .slice(0, 72);
         results.push({
           ...parsed,
           lang: parsed.actualLang,
           source: `SubtitleCat #${results.length + 1}`,
           releaseName: cleanRelease,
           exactImdb: false,
+          episodeVerified:
+            opts.type !== 'series' ||
+            evaluateSeriesEpisodeFit(cleanRelease, opts.season, opts.episode) === 'exact',
           downloads: 420,
         });
       }
@@ -1199,6 +1342,7 @@ async function fetchGestdownCandidates(opts: {
           source: `Gestdown TV #${results.length + 1}`,
           releaseName: String(item?.version || bestShow?.name || 'Gestdown').slice(0, 72),
           exactImdb: false,
+          episodeVerified: true,
           downloads: Number(item?.downloadCount) || 350,
         });
       }
@@ -1211,22 +1355,24 @@ async function fetchGestdownCandidates(opts: {
 
 function scoreSubtitleCandidate(cand: Partial<HarvestedSubtitleCandidate>, effectiveType: 'movie' | 'series'): number {
   let score = 0;
-  if (cand.verifiedVietnamese) score += 48;
-  else score += 14;
+  if (cand.verifiedVietnamese) score += 42;
+  else score += 20;
 
-  if (cand.isVnDirect) score += 26;
-  else if (cand.exactImdb) score += 22;
-  else score += 12;
+  if (cand.episodeVerified) score += 16;
+
+  if (cand.isVnDirect) score += 22;
+  else if (cand.exactImdb) score += 18;
+  else score += 10;
 
   const minSpan = effectiveType === 'series' ? 600 : 1800;
-  if ((cand.durationSpanSec || 0) >= minSpan && (cand.cueCount || 0) >= 80) score += 14;
-  else if ((cand.cueCount || 0) >= 30) score += 7;
+  if ((cand.durationSpanSec || 0) >= minSpan && (cand.cueCount || 0) >= 80) score += 12;
+  else if ((cand.cueCount || 0) >= 30) score += 6;
 
   const dl = Number(cand.downloads) || 0;
-  if (dl >= 2000) score += 10;
-  else if (dl >= 300) score += 7;
-  else if (dl >= 50) score += 4;
-  else score += 2;
+  if (dl >= 2000) score += 8;
+  else if (dl >= 300) score += 5;
+  else if (dl >= 50) score += 3;
+  else score += 1;
 
   return Math.max(10, Math.min(99, Math.round(score)));
 }
@@ -1415,10 +1561,17 @@ export async function harvestSubtitlesForMovie(opts: {
     }
   }
 
-  const verifiedViCount = allCandidates.filter((c) => c.verifiedVietnamese).length;
+  const verifiedEnCount = allCandidates.filter((c) => !c.verifiedVietnamese && c.cues && c.cues.length > 0).length;
 
-  // Wave B: English fallback only when no official HieuGaPhim Vietnamese track and fewer than 2 Vietnamese tracks found
-  if (!hasOfficialHieuGaVi && verifiedViCount < 2) {
+  // Wave B (Always-On Bilingual Engine):
+  // Fetch crisp English tracks in parallel whenever fewer than 2 English tracks were harvested so Bilingual (Việt - Anh) works on every movie & series!
+  if (verifiedEnCount < 2) {
+    if (!imdbId) {
+      imdbId = await Promise.race([
+        imdbPromise,
+        new Promise<string | null>((r) => setTimeout(() => r(null), 1200)),
+      ]);
+    }
     const enTasks: Promise<Partial<HarvestedSubtitleCandidate>[]>[] = [
       fetchOpenSubtitlesV3Candidates({
         type: effectiveType,
@@ -1426,7 +1579,7 @@ export async function harvestSubtitlesForMovie(opts: {
         season,
         episode,
         wantLang: 'en',
-        maxItems: 1,
+        maxItems: 2,
       }),
       fetchOpenSubtitlesRestCandidates({
         type: effectiveType,
@@ -1464,7 +1617,12 @@ export async function harvestSubtitlesForMovie(opts: {
         })
       );
     }
-    const enSettled = await Promise.allSettled(enTasks);
+    const enSettled = await Promise.race([
+      Promise.allSettled(enTasks),
+      new Promise<PromiseSettledResult<Partial<HarvestedSubtitleCandidate>[]>[]>((r) =>
+        setTimeout(() => r([]), 2600)
+      ),
+    ]);
     for (const r of enSettled) {
       if (r.status === 'fulfilled' && Array.isArray(r.value)) {
         allCandidates.push(...r.value);
@@ -1477,6 +1635,16 @@ export async function harvestSubtitlesForMovie(opts: {
 
   allCandidates.forEach((cand, idx) => {
     if (!cand.vtt || !cand.cues || cand.cues.length === 0) return;
+    // Final strict series episode guard across every source
+    if (
+      effectiveType === 'series' &&
+      episode &&
+      cand.releaseName &&
+      evaluateSeriesEpisodeFit(cand.releaseName, season, episode) === 'conflict'
+    ) {
+      return;
+    }
+
     const fp = `${cand.verifiedVietnamese ? 'vi' : 'en'}:${Math.round((cand.cueCount || 0) / 5)}:${String(cand.sampleLine || '').toLowerCase().slice(0, 32)}`;
     if (seenFingerprints.has(fp)) return;
     seenFingerprints.add(fp);
@@ -1485,30 +1653,36 @@ export async function harvestSubtitlesForMovie(opts: {
       id: `sub_${idx}_${Math.random().toString(36).slice(2, 7)}`,
       source: cand.source || 'Subtitle',
       releaseName: cand.releaseName || '',
-      lang: cand.lang || 'vi',
+      lang: cand.verifiedVietnamese ? 'vi' : 'en',
       verifiedVietnamese: Boolean(cand.verifiedVietnamese),
       viRatio: cand.viRatio || 0,
       cueCount: cand.cueCount || cand.cues.length,
       durationSpanSec: cand.durationSpanSec || 0,
+      lastCueSec: cand.lastCueSec || cand.cues[cand.cues.length - 1]?.endSec || 0,
       matchScore: scoreSubtitleCandidate(cand, effectiveType),
       sampleLine: cand.sampleLine || '',
       vtt: cand.vtt,
       cues: cand.cues,
       isVnDirect: cand.isVnDirect,
       exactImdb: cand.exactImdb,
+      episodeVerified: Boolean(cand.episodeVerified),
       downloads: cand.downloads,
     });
   });
 
-  uniqueScored.sort((a, b) => {
-    if (a.verifiedVietnamese !== b.verifiedVietnamese) {
-      return a.verifiedVietnamese ? -1 : 1;
+  const sortBucket = (a: HarvestedSubtitleCandidate, b: HarvestedSubtitleCandidate) => {
+    if (Boolean(a.episodeVerified) !== Boolean(b.episodeVerified)) {
+      return a.episodeVerified ? -1 : 1;
     }
     if (b.matchScore !== a.matchScore) return b.matchScore - a.matchScore;
     return (b.downloads || 0) - (a.downloads || 0);
-  });
+  };
 
-  const finalTop = uniqueScored.slice(0, 12);
+  // Reserve dedicated slots for BOTH Vietnamese (top 10) and English (top 6) so Bilingual mode always has rich tracks!
+  const viTracks = uniqueScored.filter((c) => c.verifiedVietnamese).sort(sortBucket).slice(0, 10);
+  const enTracks = uniqueScored.filter((c) => !c.verifiedVietnamese).sort(sortBucket).slice(0, 6);
+  const finalTop = [...viTracks, ...enTracks];
+
   if (finalTop.length > 0) {
     setCache(harvestCache, cacheKey, { imdbId, candidates: finalTop }, HARVEST_TTL_MS);
   }
@@ -1518,7 +1692,7 @@ export async function harvestSubtitlesForMovie(opts: {
     candidates: offsetSec
       ? finalTop.map((c) => {
           const shifted = shiftVtt(c.vtt, offsetSec);
-          return { ...c, vtt: shifted, cues: parseVttCues(shifted) };
+          return { ...c, vtt: shifted, cues: cleanAndSortCues(parseVttCues(shifted)) };
         })
       : finalTop,
   };

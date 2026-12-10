@@ -8,6 +8,12 @@ import {
   mapRawTimeToContentTime,
   AdBreakInterval,
 } from '@/lib/hlsAdFilter';
+import YouTubeCaptionOverlay from '@/components/YouTubeCaptionOverlay';
+import {
+  YouTubeCaptionSettings,
+  DEFAULT_CAPTION_SETTINGS,
+  findSmartCueIndex,
+} from '@/lib/captionSettings';
 
 const ArtPlayerView = dynamic(() => import('@/components/ArtPlayerView'), {
   ssr: false,
@@ -77,8 +83,13 @@ interface VideoPlayerProps {
   posterUrl?: string;
   initialTime?: number;
   subtitleCues?: PlayerSubtitleCue[];
+  secondarySubtitleCues?: PlayerSubtitleCue[];
   subtitleOffset?: number;
+  secondarySubtitleOffset?: number;
+  subtitleFpsRatio?: number;
   showSubtitles?: boolean;
+  captionSettings?: YouTubeCaptionSettings;
+  onCaptionSettingsChange?: (next: YouTubeCaptionSettings) => void;
   aiDubEnabled?: boolean;
   aiDubAudioUrl?: string;
   aiDubDelay?: number;
@@ -300,8 +311,13 @@ export default function VideoPlayer({
   posterUrl = '',
   initialTime = 0,
   subtitleCues = [],
+  secondarySubtitleCues = [],
   subtitleOffset = 0,
+  secondarySubtitleOffset = 0,
+  subtitleFpsRatio = 1,
   showSubtitles = false,
+  captionSettings = DEFAULT_CAPTION_SETTINGS,
+  onCaptionSettingsChange,
   aiDubEnabled = false,
   aiDubAudioUrl = '',
   aiDubDelay = 0,
@@ -406,6 +422,9 @@ export default function VideoPlayer({
   const [showResumeToast, setShowResumeToast] = useState(false);
   const [activeCueText, setActiveCueText] = useState('');
   const activeCueTextRef = useRef('');
+  const [activeSecondaryCueText, setActiveSecondaryCueText] = useState('');
+  const activeSecondaryCueTextRef = useRef('');
+  const effectiveShowSubtitles = Boolean(showSubtitles && captionSettings.mode !== 'off');
 
   // 2026 HLS SSAI Ad-Stripper & Ad-Aware Content Clock state
   const [hlsAdStats, setHlsAdStats] = useState<{
@@ -644,7 +663,7 @@ export default function VideoPlayer({
 
   useEffect(() => {
     lastSpokenCueRef.current = -1;
-  }, [subtitleCues, subtitleOffset]);
+  }, [subtitleCues, subtitleOffset, subtitleFpsRatio]);
 
   const speakCueText = useCallback(
     (text: string) => {
@@ -934,6 +953,10 @@ export default function VideoPlayer({
           setActiveCueText('');
           if (onActiveCueChange) onActiveCueChange('');
         }
+        if (activeSecondaryCueTextRef.current) {
+          activeSecondaryCueTextRef.current = '';
+          setActiveSecondaryCueText('');
+        }
         return;
       }
 
@@ -948,8 +971,9 @@ export default function VideoPlayer({
         }
       }
 
-      if (subtitleCues.length > 0 && (showSubtitles || aiDubEnabled)) {
-        const idx = findCueIndexAtTime(subtitleCues, contentTime - subtitleOffset);
+      // Primary Vietnamese cue lookup with FPS-drift compensation
+      if (subtitleCues.length > 0 && (effectiveShowSubtitles || aiDubEnabled)) {
+        const idx = findSmartCueIndex(subtitleCues, contentTime, subtitleOffset, subtitleFpsRatio, 0);
         const nextText = idx >= 0 ? subtitleCues[idx].text : '';
         if (activeCueTextRef.current !== nextText) {
           activeCueTextRef.current = nextText;
@@ -969,6 +993,29 @@ export default function VideoPlayer({
         setActiveCueText('');
         if (onActiveCueChange) onActiveCueChange('');
       }
+
+      // Secondary English cue lookup for Bilingual (VI + EN) or English-only YouTube Captions
+      const wantSecondary =
+        effectiveShowSubtitles &&
+        (captionSettings.mode === 'bilingual' || captionSettings.mode === 'en') &&
+        secondarySubtitleCues.length > 0;
+      if (wantSecondary) {
+        const enIdx = findSmartCueIndex(
+          secondarySubtitleCues,
+          contentTime,
+          secondarySubtitleOffset,
+          subtitleFpsRatio,
+          0.35
+        );
+        const nextEnText = enIdx >= 0 ? secondarySubtitleCues[enIdx].text : '';
+        if (activeSecondaryCueTextRef.current !== nextEnText) {
+          activeSecondaryCueTextRef.current = nextEnText;
+          setActiveSecondaryCueText(nextEnText);
+        }
+      } else if (activeSecondaryCueTextRef.current) {
+        activeSecondaryCueTextRef.current = '';
+        setActiveSecondaryCueText('');
+      }
     },
     [
       combinedAdIntervals,
@@ -980,30 +1027,54 @@ export default function VideoPlayer({
       pauseStudioAudio,
       syncStudioAudioPlay,
       subtitleCues,
-      showSubtitles,
+      secondarySubtitleCues,
+      effectiveShowSubtitles,
+      captionSettings.mode,
       aiDubEnabled,
       subtitleOffset,
+      secondarySubtitleOffset,
+      subtitleFpsRatio,
       onActiveCueChange,
       speakCueText,
     ]
   );
 
-  // Immediately silence/resume when manual ad toggle changes even between timeupdate ticks
+  // Immediately silence/resume when manual ad toggle or subtitle offset/mode changes
   useEffect(() => {
     if (isManualAdActive) {
       syncSubtitlesAndAiDub(latestRawTimeRef.current, true);
-    } else if (showSubtitles || aiDubEnabled) {
+    } else if (effectiveShowSubtitles || aiDubEnabled) {
       lastSpokenCueRef.current = -1;
       const v = useEmbed ? null : getActiveVideoElement();
       const t = useEmbed ? embedClockSecRef.current : v?.currentTime ?? latestRawTimeRef.current;
       const isPausedNow = useEmbed ? !embedClockPlaying : Boolean(v?.paused);
       syncSubtitlesAndAiDub(t, isPausedNow);
+    } else {
+      if (activeCueTextRef.current) {
+        activeCueTextRef.current = '';
+        setActiveCueText('');
+      }
+      if (activeSecondaryCueTextRef.current) {
+        activeSecondaryCueTextRef.current = '';
+        setActiveSecondaryCueText('');
+      }
     }
-  }, [isManualAdActive, showSubtitles, aiDubEnabled, useEmbed, embedClockPlaying, getActiveVideoElement, syncSubtitlesAndAiDub]);
+  }, [
+    isManualAdActive,
+    effectiveShowSubtitles,
+    aiDubEnabled,
+    useEmbed,
+    embedClockPlaying,
+    getActiveVideoElement,
+    syncSubtitlesAndAiDub,
+  ]);
+
+  const hasAnySubTrack = subtitleCues.length > 0 || secondarySubtitleCues.length > 0;
+  const embedSyncActive = (effectiveShowSubtitles && hasAnySubTrack) || aiDubEnabled;
 
   // Iframe Embed Mode: Safe Origin-Checked postMessage Auto-Sync Listener
   useEffect(() => {
-    if (!useEmbed || !allowedEmbedOrigin || (!showSubtitles && !aiDubEnabled)) return;
+    if (!useEmbed || !allowedEmbedOrigin || !embedSyncActive) return;
 
     const handleEmbedMessage = (event: MessageEvent) => {
       // Strict origin validation: ignore messages from any origin other than the active embed iframe
@@ -1026,11 +1097,11 @@ export default function VideoPlayer({
 
     window.addEventListener('message', handleEmbedMessage);
     return () => window.removeEventListener('message', handleEmbedMessage);
-  }, [useEmbed, allowedEmbedOrigin, showSubtitles, aiDubEnabled, syncSubtitlesAndAiDub]);
+  }, [useEmbed, allowedEmbedOrigin, embedSyncActive, syncSubtitlesAndAiDub]);
 
   // Iframe Embed Mode: High-Precision Virtual Sync Clock (runs when postMessage is unavailable)
   useEffect(() => {
-    if (!useEmbed || (!showSubtitles && !aiDubEnabled)) return;
+    if (!useEmbed || !embedSyncActive) return;
 
     let lastTick = performance.now();
     const timer = setInterval(() => {
@@ -1051,7 +1122,7 @@ export default function VideoPlayer({
     }, 120);
 
     return () => clearInterval(timer);
-  }, [useEmbed, showSubtitles, aiDubEnabled, embedClockPlaying, isManualAdActive, syncSubtitlesAndAiDub]);
+  }, [useEmbed, embedSyncActive, embedClockPlaying, isManualAdActive, syncSubtitlesAndAiDub]);
 
   const adjustEmbedClock = useCallback(
     (deltaSec: number) => {
@@ -1085,8 +1156,23 @@ export default function VideoPlayer({
     [stripHlsAds, handleAdPlaylistAnalyzed]
   );
 
+  const renderCaptionOverlay = (isControlsVisible = false, topOffsetPx = 12) => (
+    <YouTubeCaptionOverlay
+      primaryText={effectiveShowSubtitles ? activeCueText : ''}
+      secondaryText={effectiveShowSubtitles ? activeSecondaryCueText : ''}
+      settings={captionSettings}
+      onChangeSettings={onCaptionSettingsChange}
+      hasPrimaryTrack={subtitleCues.length > 0}
+      hasSecondaryTrack={secondarySubtitleCues.length > 0}
+      isControlsVisible={isControlsVisible}
+      isPausedForAd={isPausedForAd}
+      showQuickGear={Boolean(onCaptionSettingsChange)}
+      topOffsetPx={topOffsetPx}
+    />
+  );
+
   const renderAdPausedOverlay = () => {
-    if (!isPausedForAd || (!showSubtitles && !aiDubEnabled)) return null;
+    if (!isPausedForAd || (!effectiveShowSubtitles && !aiDubEnabled)) return null;
     return (
       <div
         style={{
@@ -1150,7 +1236,7 @@ export default function VideoPlayer({
   // ENGINE 1: Embed mode (Iframe + Origin-Checked postMessage Auto-Sync & Floating Virtual Sync Clock for Subtitles/AI Dubbing)
   if (useEmbed && officialPlayerUrl) {
     const needsNoReferrer = /(hieugaphim\.fun|loadvid\.com|phimapi\.com)/i.test(officialPlayerUrl);
-    const embedOverlayActive = showSubtitles || aiDubEnabled;
+    const embedOverlayActive = embedSyncActive;
     return (
       <div
         ref={containerRef}
@@ -1430,31 +1516,8 @@ export default function VideoPlayer({
           </div>
         )}
 
-        {/* Cinema Subtitle Overlay directly over Iframe Embed */}
-        {showSubtitles && activeCueText && !isPausedForAd && (
-          <div
-            style={{
-              position: 'absolute',
-              left: '50%',
-              bottom: '66px',
-              transform: 'translateX(-50%)',
-              maxWidth: '86%',
-              padding: '7px 16px',
-              borderRadius: '8px',
-              background: 'rgba(0, 0, 0, 0.82)',
-              color: '#fff',
-              fontSize: 'clamp(0.95rem, 1.8vw, 1.3rem)',
-              fontWeight: 600,
-              lineHeight: 1.45,
-              textAlign: 'center',
-              textShadow: '0 2px 6px rgba(0,0,0,0.95)',
-              pointerEvents: 'none',
-              zIndex: 40,
-            }}
-          >
-            {activeCueText}
-          </div>
-        )}
+        {/* Bilingual YouTube-Style External Caption Overlay over Iframe Embed */}
+        {renderCaptionOverlay(true, 52)}
 
         {renderAdPausedOverlay()}
       </div>
@@ -1534,31 +1597,8 @@ export default function VideoPlayer({
           />
         )}
 
-        {/* Cinema Subtitle Overlay over ExoPlayer */}
-        {showSubtitles && activeCueText && (
-          <div
-            style={{
-              position: 'absolute',
-              left: '50%',
-              bottom: '68px',
-              transform: 'translateX(-50%)',
-              maxWidth: '86%',
-              padding: '7px 16px',
-              borderRadius: '8px',
-              background: 'rgba(0, 0, 0, 0.8)',
-              color: '#fff',
-              fontSize: 'clamp(0.95rem, 1.8vw, 1.3rem)',
-              fontWeight: 600,
-              lineHeight: 1.45,
-              textAlign: 'center',
-              textShadow: '0 2px 6px rgba(0,0,0,0.95)',
-              pointerEvents: 'none',
-              zIndex: 40,
-            }}
-          >
-            {activeCueText}
-          </div>
-        )}
+        {/* Bilingual YouTube-Style External Caption Overlay over ExoPlayer */}
+        {renderCaptionOverlay(true, 14)}
 
         {aiDubEnabled && (
           <div
@@ -1667,31 +1707,8 @@ export default function VideoPlayer({
           />
         )}
 
-        {/* Cinema Subtitle Overlay over ArtPlayer */}
-        {showSubtitles && activeCueText && (
-          <div
-            style={{
-              position: 'absolute',
-              left: '50%',
-              bottom: '64px',
-              transform: 'translateX(-50%)',
-              maxWidth: '86%',
-              padding: '7px 16px',
-              borderRadius: '8px',
-              background: 'rgba(0, 0, 0, 0.8)',
-              color: '#fff',
-              fontSize: 'clamp(0.95rem, 1.8vw, 1.3rem)',
-              fontWeight: 600,
-              lineHeight: 1.45,
-              textAlign: 'center',
-              textShadow: '0 2px 6px rgba(0,0,0,0.95)',
-              pointerEvents: 'none',
-              zIndex: 40,
-            }}
-          >
-            {activeCueText}
-          </div>
-        )}
+        {/* Bilingual YouTube-Style External Caption Overlay over ArtPlayer */}
+        {renderCaptionOverlay(true, 14)}
 
         {aiDubEnabled && (
           <div
@@ -1784,29 +1801,8 @@ export default function VideoPlayer({
           />
         )}
 
-        {showSubtitles && activeCueText && (
-          <div
-            style={{
-              position: 'absolute',
-              left: '50%',
-              bottom: '64px',
-              transform: 'translateX(-50%)',
-              maxWidth: '86%',
-              padding: '7px 16px',
-              borderRadius: '8px',
-              background: 'rgba(0, 0, 0, 0.8)',
-              color: '#fff',
-              fontSize: 'clamp(0.95rem, 1.8vw, 1.3rem)',
-              fontWeight: 600,
-              lineHeight: 1.45,
-              textAlign: 'center',
-              pointerEvents: 'none',
-              zIndex: 25,
-            }}
-          >
-            {activeCueText}
-          </div>
-        )}
+        {/* Bilingual YouTube-Style External Caption Overlay over Native HTML5 */}
+        {renderCaptionOverlay(true, 14)}
 
         {renderAdPausedOverlay()}
 
@@ -1930,32 +1926,8 @@ export default function VideoPlayer({
         />
       )}
 
-      {/* Cinema Subtitle Overlay */}
-      {showSubtitles && activeCueText && (
-        <div
-          style={{
-            position: 'absolute',
-            left: '50%',
-            bottom: showControls ? '86px' : '28px',
-            transform: 'translateX(-50%)',
-            maxWidth: '86%',
-            padding: '7px 16px',
-            borderRadius: '8px',
-            background: 'rgba(0, 0, 0, 0.78)',
-            color: '#fff',
-            fontSize: 'clamp(0.95rem, 1.8vw, 1.3rem)',
-            fontWeight: 600,
-            lineHeight: 1.45,
-            textAlign: 'center',
-            textShadow: '0 2px 6px rgba(0,0,0,0.95)',
-            pointerEvents: 'none',
-            zIndex: 22,
-            transition: 'bottom 0.25s ease',
-          }}
-        >
-          {activeCueText}
-        </div>
-      )}
+      {/* Bilingual YouTube-Style External Caption Overlay over HLS Cinema */}
+      {renderCaptionOverlay(showControls, 56)}
 
       {renderAdPausedOverlay()}
 

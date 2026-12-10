@@ -130,8 +130,25 @@ export async function probeImageDimensions(
 ): Promise<ImageDimensions | null> {
   if (!url || url.includes('placehold.co')) return null;
 
+  let fetchTarget = url;
+  if (url.startsWith('/api/img?')) {
+    try {
+      const qs = new URLSearchParams(url.slice('/api/img?'.length));
+      const inner = qs.get('u');
+      if (inner && /^https?:\/\//i.test(inner)) {
+        fetchTarget = inner;
+      } else {
+        return null;
+      }
+    } catch {
+      return null;
+    }
+  } else if (!/^https?:\/\//i.test(url)) {
+    return null;
+  }
+
   const now = Date.now();
-  const cached = dimCache.get(url);
+  const cached = dimCache.get(fetchTarget);
   if (cached && now < cached.expiry) {
     return cached.dim;
   }
@@ -141,7 +158,7 @@ export async function probeImageDimensions(
   let result: ImageDimensions | null = null;
 
   try {
-    const res = await fetch(url, {
+    const res = await fetch(fetchTarget, {
       signal: ctrl.signal,
       headers: {
         Range: 'bytes=0-32767',
@@ -186,6 +203,6 @@ export async function probeImageDimensions(
     const firstKey = dimCache.keys().next().value;
     if (firstKey) dimCache.delete(firstKey);
   }
-  dimCache.set(url, { dim: result, expiry: now + (result ? DIM_CACHE_TTL : 5 * 60 * 1000) });
+  dimCache.set(fetchTarget, { dim: result, expiry: now + (result ? DIM_CACHE_TTL : 5 * 60 * 1000) });
   return result;
 }

@@ -1,0 +1,460 @@
+/**
+ * Nguồn bóng đá trực tiếp (ColaTV, GaVang, KhanDai, XoiChe, lịch phát sóng & M3U).
+ */
+const { axios, http } = require("./core");
+
+// =========================================================================
+// 4. BÓNG ĐÁ M3U EXTRACTOR & COLA TV (VUMINHTHANH) CHRONOLOGICAL SORTER
+// =========================================================================
+const COLA_TV_LOGO = "https://raw.githubusercontent.com/quanlehong539/VTC-Now/refs/heads/main/ColaTV_logo.png";
+const GAVANG_33_LOGO = "https://raw.githubusercontent.com/quanlehong539/VTC-Now/refs/heads/main/GaVang33_logo.png";
+const KHANDAI_TV_LOGO = "https://khandai1.link/images/logo-220.webp";
+const GAVANG_24H_LOGO = "https://cdn.gavangtv2026c.com/2026/07/cropped-gavangtv-logo.webp";
+const XOICHE_TV_LOGO = "https://xoiche2.live/images/logo-220.webp";
+const COLA_TV_UA = "Mozilla/5.0 (Linux; Android 10; K) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Mobile Safari/537.36";
+
+const COLA_TV_STREAMS = [
+    { id: "cola_aqua", name: "BLV Aqua", streamUrl: "https://live05.msdht.app/live/18812304.m3u8" },
+    { id: "cola_bidao", name: "BLV Bí Đao", streamUrl: "https://live05.msdht.app/live/99121525.m3u8" },
+    { id: "cola_casting", name: "BLV Casting", streamUrl: "https://live05.msdht.app/live/84753337.m3u8" },
+    { id: "cola_coca", name: "BLV Coca", streamUrl: "https://live05.msdht.app/live/24561735.m3u8" },
+    { id: "cola_cozy", name: "BLV Cozy", streamUrl: "https://live05.msdht.app/live/87379114.m3u8" },
+    { id: "cola_c2", name: "BLV C2", streamUrl: "https://live05.msdht.app/live/08552895.m3u8" },
+    { id: "cola_drthanh", name: "BLV Dr Thanh", streamUrl: "https://live05.msdht.app/live/79665343.m3u8" },
+    { id: "cola_fanta", name: "BLV Fanta", streamUrl: "https://live05.msdht.app/live/71426314.m3u8" },
+    { id: "cola_gialang", name: "BLV Già Làng", streamUrl: "https://live05.msdht.app/live/14830711.m3u8" },
+    { id: "cola_hovan", name: "BLV Hổ Vằn", streamUrl: "https://live05.msdht.app/live/07428422.m3u8" },
+    { id: "cola_khongdo", name: "BLV Không Độ", streamUrl: "https://live05.msdht.app/live/41943555.m3u8" },
+    { id: "cola_lavie", name: "BLV Lavie", streamUrl: "https://live05.msdht.app/live/75748097.m3u8" },
+    { id: "cola_monster", name: "BLV Monster", streamUrl: "https://live05.msdht.app/live/75915087.m3u8" },
+    { id: "cola_mountaindew", name: "BLV Mountain Dew", streamUrl: "https://live05.msdht.app/live/87547578.m3u8" },
+    { id: "cola_olong", name: "BLV Ôlong", streamUrl: "https://live05.msdht.app/live/97312754.m3u8" },
+    { id: "cola_pepsi", name: "BLV Pepsi", streamUrl: "https://live05.msdht.app/live/43612277.m3u8" },
+    { id: "cola_pocari", name: "BLV Pocari", streamUrl: "https://live05.msdht.app/live/19919577.m3u8" },
+    { id: "cola_redbull", name: "BLV Redbull", streamUrl: "https://live05.msdht.app/live/68848594.m3u8" },
+    { id: "cola_revive", name: "BLV Revive", streamUrl: "https://live05.msdht.app/live/33982309.m3u8" },
+    { id: "cola_rockstar", name: "BLV Rockstar", streamUrl: "https://live05.msdht.app/live/82054853.m3u8" },
+    { id: "cola_rongdo", name: "BLV Rồng Đỏ", streamUrl: "https://live05.msdht.app/live/88508431.m3u8" },
+    { id: "cola_samurai", name: "BLV Samurai", streamUrl: "https://live05.msdht.app/live/07808742.m3u8" },
+    { id: "cola_soda", name: "BLV Soda", streamUrl: "https://live05.msdht.app/live/02456966.m3u8" },
+    { id: "cola_sprite", name: "BLV Sprite", streamUrl: "https://live05.msdht.app/live/03698521.m3u8" }
+].map(ch => ({
+    ...ch,
+    shortGroup: "COLA TV",
+    group: "🔴 ⚽ COLA TV",
+    poster: COLA_TV_LOGO,
+    userAgent: COLA_TV_UA
+}));
+
+const GAVANG_33_STREAMS = [
+    { id: "gavang33_sieubeu", name: "BLV Gà Siêu Bệu", streamUrl: "https://live2.zktsva.app/live/289650.m3u8" },
+    { id: "gavang33_sieukieu", name: "BLV Gà Siêu Kiêu", streamUrl: "https://live2.zktsva.app/live/741294.m3u8" },
+    { id: "gavang33_sieungo", name: "BLV Gà Siêu Ngố", streamUrl: "https://live2.zktsva.app/live/301238.m3u8" },
+    { id: "gavang33_sieunhi", name: "BLV Gà Siêu Nhí", streamUrl: "https://live2.zktsva.app/live/301263.m3u8" },
+    { id: "gavang33_sieupeo", name: "BLV Gà Siêu Péo", streamUrl: "https://live2.zktsva.app/live/303098.m3u8" },
+    { id: "gavang33_sieuquy", name: "BLV Gà Siêu Quỷ", streamUrl: "https://live2.zktsva.app/live/304565.m3u8" },
+    { id: "gavang33_sieuto", name: "BLV Gà Siêu Tồ", streamUrl: "https://live2.zktsva.app/live/796315.m3u8" },
+    { id: "gavang33_sieutoc", name: "BLV Gà Siêu Tốc", streamUrl: "https://live2.zktsva.app/live/307240.m3u8" },
+    { id: "gavang33_sieugay", name: "BLV Gà Siêu Gáy", streamUrl: "https://live2.zktsva.app/live/294335.m3u8" },
+    { id: "gavang33_sieuson", name: "BLV Gà Siêu Son", streamUrl: "https://live2.zktsva.app/live/306290.m3u8" }
+].map(ch => ({
+    ...ch,
+    shortGroup: "GÀ VÀNG 33",
+    group: "🔴 ⚽ GÀ VÀNG 33",
+    poster: GAVANG_33_LOGO,
+    userAgent: COLA_TV_UA
+}));
+
+const GAVANG_33_SV2_STREAMS = [
+    { id: "gavang33_sv2_olong", name: "BLV Gà Ô Long", streamUrl: "https://live2.zktsva.app/live/432017.flv" },
+    { id: "gavang33_sv2_sieubeu", name: "BLV Gà Siêu Bệu", streamUrl: "https://live2.zktsva.app/live/289650.flv" },
+    { id: "gavang33_sv2_sieukieu", name: "BLV Gà Siêu Kiêu", streamUrl: "https://live2.zktsva.app/live/741294.flv" },
+    { id: "gavang33_sv2_sieungo", name: "BLV Gà Siêu Ngố", streamUrl: "https://live2.zktsva.app/live/301238.flv" },
+    { id: "gavang33_sv2_sieunhi", name: "BLV Gà Siêu Nhí", streamUrl: "https://live2.zktsva.app/live/301263.flv" },
+    { id: "gavang33_sv2_sieupeo", name: "BLV Gà Siêu Péo", streamUrl: "https://live2.zktsva.app/live/303098.flv" },
+    { id: "gavang33_sv2_sieuquy", name: "BLV Gà Siêu Quỷ", streamUrl: "https://live2.zktsva.app/live/304565.flv" },
+    { id: "gavang33_sv2_sieuto", name: "BLV Gà Siêu Tồ", streamUrl: "https://live2.zktsva.app/live/796315.flv" },
+    { id: "gavang33_sv2_sieutoc", name: "BLV Gà Siêu Tốc", streamUrl: "https://live2.zktsva.app/live/307240.flv" },
+    { id: "gavang33_sv2_sieugay", name: "BLV Gà Siêu Gáy", streamUrl: "https://live2.zktsva.app/live/294335.flv" },
+    { id: "gavang33_sv2_sieuson", name: "BLV Gà Siêu Son", streamUrl: "https://live2.zktsva.app/live/306290.flv" }
+].map(ch => ({
+    ...ch,
+    shortGroup: "GÀ VÀNG 33 SV2",
+    group: "🔴 ⚽ GÀ VÀNG 33 SV2",
+    poster: GAVANG_33_LOGO,
+    userAgent: COLA_TV_UA
+}));
+
+const KHANDAI_TV_STREAMS = [
+    { id: "khandai_chimnho", name: "BLV Chim Nhỏ", streamUrl: "https://luong.phaohoa.live/live/phaohoa5/index.m3u8" },
+    { id: "khandai_enzo", name: "BLV Enzo", streamUrl: "https://luong.phaohoa.live/live/phaohoa2/index.m3u8" },
+    { id: "khandai_famy", name: "BLV Famy", streamUrl: "https://luong.phaohoa.live/live/phaohoa6/index.m3u8" },
+    { id: "khandai_nguoikien", name: "BLV Người Kiến", streamUrl: "https://luong.phaohoa.live/live/phaohoa1/index.m3u8" },
+    { id: "khandai_kaka", name: "BLV KaKa", streamUrl: "https://luong.phaohoa.live/live/phaohoa7/index.m3u8" },
+    { id: "khandai_phaothu", name: "BLV Pháo Thủ", streamUrl: "https://luong.phaohoa.live/live/phaohoa4/index.m3u8" },
+    { id: "khandai_tay", name: "BLV Tày", streamUrl: "https://luong.phaohoa.live/live/phaohoa8/index.m3u8" },
+    { id: "khandai_tieumay", name: "BLV Tiểu Mây", streamUrl: "https://luong.phaohoa.live/live/phaohoa9/index.m3u8" },
+    { id: "khandai_vanminh", name: "BLV Văn Minh", streamUrl: "https://luong.phaohoa.live/live/phaohoa3/index.m3u8" },
+    { id: "khandai_leesin", name: "BLV Lee Sin", streamUrl: "https://luong.phaohoa.live/live/phaohoa10/index.m3u8" }
+].map(ch => ({
+    ...ch,
+    shortGroup: "KHÁN ĐÀI TV",
+    group: "🔴 ⚽ 🏐 KHÁN ĐÀI TV",
+    poster: KHANDAI_TV_LOGO,
+    userAgent: COLA_TV_UA
+}));
+
+const GAVANG_24H_STREAMS = [
+    { id: "gavang24h_suplo", name: "BLV SÚP LƠ", streamUrl: "https://playback.livetl004.com/live/6a9a5525864ea536c2577392.flv" },
+    { id: "gavang24h_cris", name: "BLV CRIS", streamUrl: "https://playback.livetl004.com/live/69aa9525f5ec459ae275b43f.flv" },
+    { id: "gavang24h_giangadan", name: "BLV GIÀNG A DÂN", streamUrl: "https://playback.livetl004.com/live/69f42e961f739deff81510c0.flv" },
+    { id: "gavang24h_saitama", name: "BLV SAITAMA", streamUrl: "https://playback.livetl004.com/live/69f42e961f739deff81510c0.flv" },
+    { id: "gavang24h_sieuquay", name: "BLV SIÊU QUẬY", streamUrl: "https://playback.livetl002.com/live/6a2a59b347bbddd62a8dc4e4.flv" },
+    { id: "gavang24h_cotunghiem", name: "BLV CỐ TƯ NGHIÊM", streamUrl: "https://playback.livetl004.com/live/69a1aaa7230584579e2d5ce1.flv" },
+    { id: "gavang24h_kayti", name: "BLV KAYTI", streamUrl: "https://playback.livetl004.com/live/69b8e6f43bcf2231c35d5144.flv" },
+    { id: "gavang24h_camap", name: "BLV CÁ MẬP", streamUrl: "https://playback.livetl006.com/live/6a0c7c4b1ae4d6db02433c48.flv" },
+    { id: "gavang24h_lubo", name: "BLV LỮ BỐ", streamUrl: "https://playback.livetl006.com/live/6a9776215126529dede9bf51.flv" },
+    { id: "gavang24h_thichduthu", name: "BLV THÍCH ĐỦ THỨ", streamUrl: "https://playback.livetl002.com/live/6a704ad865997681f18c2160.flv" },
+    { id: "gavang24h_khanghi", name: "BLV KHANG HI", streamUrl: "https://playback.livetl006.com/live/6a7c0d8f65997681f18cacc4.flv" },
+    { id: "gavang24h_rio", name: "BLV RIO", streamUrl: "https://playback.livetl004.com/live/6a01a2511e8555d7a3685f5c.flv" },
+    { id: "gavang24h_mannui", name: "BLV MÁN NÚI", streamUrl: "https://playback.livetl002.com/live/69cf6331585c5992182f4160.flv" },
+    { id: "gavang24h_along", name: "BLV A LONG", streamUrl: "https://playback.livetl004.com/live/69ef10b47146e04fbe6d4363.flv" },
+    { id: "gavang24h_meomeo", name: "BLV MEOMEO", streamUrl: "https://playback.livetl004.com/live/69be75e0a0a45974afb67776.flv" },
+    { id: "gavang24h_doandu", name: "BLV ĐOÀN DỰ", streamUrl: "https://playback.livetl006.com/live/6a5df755b89dded67b39b8bc.flv" },
+    { id: "gavang24h_nguoikien", name: "BLV NGƯỜI KIẾN", streamUrl: "https://playback.livetl004.com/live/6a439a7fb89dded67b208b87.flv" },
+    { id: "gavang24h_titan", name: "BLV Titan", streamUrl: "https://playback.livetl006.com/live/69d37c3a4da3e15776b6db56.flv" }
+].map(ch => ({
+    ...ch,
+    shortGroup: "GÀ VÀNG 24h",
+    group: "🔴 ⚽ 🏐 GÀ VÀNG 24h",
+    poster: GAVANG_24H_LOGO,
+    userAgent: COLA_TV_UA
+}));
+
+const XOICHE_TV_STREAMS = [
+    { id: "xoiche_xoixeo", name: "BLV Xôi Xéo", streamUrl: "https://live.khoga.space/live/livehub1/index.m3u8" },
+    { id: "xoiche_xoiga", name: "BLV Xôi Gà", streamUrl: "https://live.khoga.space/live/livehub2/index.m3u8" },
+    { id: "xoiche_xoixoai", name: "BLV Xôi Xoài", streamUrl: "https://live.khoga.space/live/livehub3/index.m3u8" },
+    { id: "xoiche_garung", name: "BLV Gà Rừng", streamUrl: "https://live.khoga.space/live/livehub4/index.m3u8" },
+    { id: "xoiche_khoche", name: "BLV Khô Chè", streamUrl: "https://live.khoga.space/live/livehub5/index.m3u8" },
+    { id: "xoiche_gatre", name: "BLV Gà Tre", streamUrl: "https://live.khoga.space/live/livehub6/index.m3u8" },
+    { id: "xoiche_tammao", name: "BLV Tam Mao", streamUrl: "https://live.khoga.space/live/livehub8/index.m3u8" },
+    { id: "xoiche_khocay", name: "BLV Khô Cay", streamUrl: "https://live.khoga.space/live/livehub9/index.m3u8" },
+    { id: "xoiche_tay", name: "BLV Tày", streamUrl: "https://live.khoga.space/live/livehub10/index.m3u8" }
+].map(ch => ({
+    ...ch,
+    shortGroup: "XÔI CHÈ TV",
+    group: "🔴 ⚽ 🏐 XÔI CHÈ TV",
+    poster: XOICHE_TV_LOGO,
+    userAgent: COLA_TV_UA
+}));
+
+const ALL_COMMENTATOR_STREAMS = [
+    ...COLA_TV_STREAMS,
+    ...GAVANG_33_STREAMS,
+    ...GAVANG_33_SV2_STREAMS,
+    ...KHANDAI_TV_STREAMS,
+    ...GAVANG_24H_STREAMS,
+    ...XOICHE_TV_STREAMS
+];
+
+function getVietnamNow() {
+    const now = new Date();
+    const utc = now.getTime() + (now.getTimezoneOffset() * 60000);
+    return new Date(utc + (7 * 3600000));
+}
+
+function parseMatchKickoffTime(rawTitle) {
+    if (!rawTitle) return { timestamp: null, status: 'undated', formattedTime: '', diffMinutes: 0 };
+    const vnNow = getVietnamNow();
+    const currentYear = vnNow.getFullYear();
+    const currentMonth = vnNow.getMonth() + 1;
+    const currentDay = vnNow.getDate();
+
+    let hour = null, minute = null, day = null, month = null, year = currentYear;
+    let isExplicitLive = /(?:^|\s|\[)(?:live|trực tiếp|đang đá|hiệp 1|hiệp 2)(?:\s|\]|$)/i.test(rawTitle);
+
+    // Pattern 1: 19:30 18/10 or 19h30 18-10 or 19:30 18/10/2026
+    const p1 = rawTitle.match(/(?:^|[^\d])(\d{1,2})[h:](\d{2})\s*[-/|\s]\s*(\d{1,2})[\/\-](\d{1,2})(?:[\/\-](\d{4}))?/i);
+    // Pattern 2: 18/10 19:30 or 18/10/2026 19:30
+    const p2 = rawTitle.match(/(?:^|[^\d])(\d{1,2})[\/\-](\d{1,2})(?:[\/\-](\d{4}))?\s*[-/|\s]\s*(\d{1,2})[h:](\d{2})/i);
+    // Pattern 3: [19:30] or 19h30
+    const p3 = rawTitle.match(/(?:^|[^\d])(\d{1,2})[h:](\d{2})(?![h:\d])/i);
+
+    if (p1) {
+        hour = parseInt(p1[1], 10); minute = parseInt(p1[2], 10);
+        day = parseInt(p1[3], 10); month = parseInt(p1[4], 10);
+        if (p1[5]) year = parseInt(p1[5], 10);
+    } else if (p2) {
+        day = parseInt(p2[1], 10); month = parseInt(p2[2], 10);
+        if (p2[3]) year = parseInt(p2[3], 10);
+        hour = parseInt(p2[4], 10); minute = parseInt(p2[5], 10);
+    } else if (p3) {
+        hour = parseInt(p3[1], 10); minute = parseInt(p3[2], 10);
+        day = currentDay; month = currentMonth;
+    }
+
+    if (hour !== null && minute !== null && day !== null && month !== null) {
+        const matchVnDate = new Date(year, month - 1, day, hour, minute, 0);
+        const diffMinutes = (vnNow.getTime() - matchVnDate.getTime()) / (60 * 1000);
+        const formattedTime = (hour < 10 ? '0' + hour : hour) + ':' + (minute < 10 ? '0' + minute : minute) + ' ' + (day < 10 ? '0' + day : day) + '/' + (month < 10 ? '0' + month : month);
+
+        let status = 'upcoming';
+        if (isExplicitLive || (diffMinutes >= -15 && diffMinutes <= 135)) {
+            status = 'live';
+        } else if (diffMinutes > 135) {
+            status = 'ended';
+        }
+
+        return {
+            timestamp: matchVnDate.getTime(),
+            status,
+            formattedTime,
+            diffMinutes,
+            hour, minute, day, month, year
+        };
+    }
+
+    return {
+        timestamp: null,
+        status: isExplicitLive ? 'live' : 'undated',
+        formattedTime: isExplicitLive ? 'LIVE' : '',
+        diffMinutes: 0
+    };
+}
+
+function sortFootballMatchesChronologically(matches) {
+    return matches.sort((a, b) => {
+        const tA = a.timing || parseMatchKickoffTime(a.name || a.rawName || '');
+        const tB = b.timing || parseMatchKickoffTime(b.name || b.rawName || '');
+
+        const statusWeight = { 'live': 1, 'upcoming': 2, 'undated': 3, 'ended': 4 };
+        const wA = statusWeight[tA.status] || 3;
+        const wB = statusWeight[tB.status] || 3;
+
+        if (wA !== wB) return wA - wB;
+
+        // Both are LIVE: most recent kickoff first (or highest stream count)
+        if (tA.status === 'live' && tB.status === 'live') {
+            if (tA.timestamp && tB.timestamp) return b.timestamp - a.timestamp;
+            return (b.streams?.length || 0) - (a.streams?.length || 0);
+        }
+
+        // Both are UPCOMING: earliest kickoff first (nearest future)
+        if (tA.status === 'upcoming' && tB.status === 'upcoming') {
+            if (tA.timestamp && tB.timestamp) return tA.timestamp - tB.timestamp;
+        }
+
+        // Concluded / ended: most recent first
+        if (tA.status === 'ended' && tB.status === 'ended') {
+            if (tA.timestamp && tB.timestamp) return b.timestamp - a.timestamp;
+        }
+
+        return (b.streams?.length || 0) - (a.streams?.length || 0);
+    });
+}
+
+function generateFootballM3uPlaylist(matches, options = {}) {
+    const lines = [
+        '#EXTM3U name="TUNGNUI PRO - Trực Tiếp Bóng Đá & Cola TV"',
+        `# Lịch Phát Sóng Cập Nhật Theo Giờ Việt Nam (GMT+7) - ${new Date().toISOString()}`,
+        `# Tự Động Phân Loại: Đang Diễn Ra (LIVE) -> Sắp Khởi Tranh (Sắp Diễn Ra)`
+    ];
+    const groupFilter = options.group || 'all';
+
+    for (const m of matches) {
+        if (!m || !Array.isArray(m.streams)) continue;
+        if (groupFilter === 'cola' && !m.name?.includes('COLA TV') && !m.genre?.includes('COLA TV') && !m.id?.includes('cola_')) continue;
+
+        for (let i = 0; i < m.streams.length; i++) {
+            const st = m.streams[i];
+            if (!st.url || !st.url.startsWith('http')) continue;
+
+            const streamLabel = m.streams.length > 1 ? `${m.name} (${st.name || `Link ${i + 1}`})` : m.name;
+            const groupTitle = m.genre || (m.name?.includes('COLA TV') ? "🔴 ⚽ COLA TV" : "🔴 ⚽ TRỰC TIẾP HÔM NAY");
+            const logo = m.poster || COLA_TV_LOGO;
+            const ua = st.behaviorHints?.proxyHeaders?.request?.["User-Agent"] || COLA_TV_UA;
+
+            lines.push(`#EXTINF:-1 group-title="${groupTitle}" tvg-logo="${logo}", ${streamLabel}`);
+            if (ua) {
+                lines.push(`#EXTVLCOPT:http-user-agent=${ua}`);
+            }
+            lines.push(st.url);
+        }
+    }
+
+    return lines.join("\n");
+}
+
+const fetchLiveMatches = async (cache) => {
+    const cached = cache ? cache.get("live_sports_matches_v2") : null;
+    if (cached) return cached;
+
+    const matchesMap = new Map();
+    // Use dedicated sports & football live schedule M3U (excluding general TV playlists)
+    const M3U_BONG_DA = [ 
+        "https://thtt.pages.dev/tttt.m3u"
+    ];
+
+    const TV_IGNORE_KEYWORDS = [
+        'vtv', 'htv', 'vtvcab', 'sctv', 'thvl', 'antv', 'qpvn', 'vtc', 
+        'radio', 'vov', 'voh', 'trong nước', 'địa phương', 'thiết yếu', 
+        'phim truyện', 'hài', 'ca nhạc', 'giải trí', 'truyền hình', 'thời sự'
+    ];
+
+    for (const m3uUrl of M3U_BONG_DA) {
+        try {
+            const res = await axios.get(m3uUrl, { timeout: 4500, headers: { "User-Agent": "Mozilla/5.0" } });
+            const lines = res.data.split("\n");
+            let currentMeta = null;
+
+            for (let line of lines) {
+                line = line.trim();
+                if (line.startsWith("#EXTINF:")) {
+                    const nameMatch = line.match(/,(.+)$/);
+                    const logoMatch = line.match(/tvg-logo="([^"]+)"/);
+                    const groupMatch = line.match(/group-title="([^"]+)"/);
+
+                    if (nameMatch) {
+                        const rawName = nameMatch[1].replace(/\uFFFD/g, '').trim();
+                        const rawNameLower = rawName.toLowerCase();
+                        const groupStr = (groupMatch ? groupMatch[1] : "").toLowerCase();
+
+                        // Skip changelog/updated markers
+                        if (rawNameLower.startsWith("updated") || groupStr.startsWith("updated")) {
+                            currentMeta = null;
+                            continue;
+                        }
+
+                        // Strictly exclude general TV / radio channels
+                        const isTvChannel = TV_IGNORE_KEYWORDS.some(k => rawNameLower.includes(k) || groupStr.includes(k));
+                        const timing = parseMatchKickoffTime(rawName);
+                        const hasTiming = timing.status !== 'undated';
+                        const isSportsMatch = rawNameLower.includes(" vs ") || 
+                                              rawName.includes("⚽") || 
+                                              rawName.includes("🏀") || 
+                                              rawName.includes("🏐") || 
+                                              rawName.includes("🎮") || 
+                                              hasTiming;
+
+                        if (isSportsMatch && !isTvChannel) {
+                            // Extract clean match title by stripping leading emojis, replacement chars, timestamps, and trailing commentator parentheses
+                            let cleanMatchName = rawName
+                                .replace(/^([^\w\d\u00C0-\u1EF9]+)?(\d{1,2}[h:]\d{2}\s+\d{1,2}[\/\-]\d{1,2}(?:[\/\-]\d{2,4})?\s+)?([^\w\d\u00C0-\u1EF9]+)?/i, '')
+                                .split(/\[|\(|\- |\|/)[0]
+                                .trim();
+                            if (!cleanMatchName) cleanMatchName = rawName;
+
+                            const matchKey = cleanMatchName
+                                .toLowerCase()
+                                .normalize("NFD").replace(/[\u0300-\u036f]/g, "")
+                                .replace(/\b(fc|clb|sc|cf|ac|afc|fk)\b/g, '')
+                                .replace(/[^a-z0-9]/g, '');
+
+                            let displayName = `⚽ ${cleanMatchName}`;
+                            if (timing.status === 'live') {
+                                displayName = `🔴 [LIVE] ${timing.formattedTime ? `${timing.formattedTime} • ` : ''}${cleanMatchName}`;
+                            } else if (timing.status === 'upcoming' && timing.formattedTime) {
+                                displayName = `⏳ [${timing.formattedTime}] ${cleanMatchName}`;
+                            }
+
+                            const hashKey = matchKey || Buffer.from(cleanMatchName).toString("hex");
+                            currentMeta = { 
+                                rawName, 
+                                matchKey: hashKey,
+                                matchName: cleanMatchName, 
+                                displayName,
+                                matchId: "match_m3u_" + hashKey.slice(0, 24), 
+                                poster: logoMatch ? logoMatch[1] : "https://images.unsplash.com/photo-1508098682722-e99c43a406b2?w=500&q=80", 
+                                group: groupMatch ? groupMatch[1] : "⚽ Trực Tiếp Hôm Nay",
+                                timing
+                            };
+                        } else {
+                            currentMeta = null;
+                        }
+                    }
+                } else if (line.startsWith("http") && currentMeta) {
+                    const mapKey = currentMeta.matchKey || currentMeta.matchName;
+                    if (!matchesMap.has(mapKey)) { 
+                        matchesMap.set(mapKey, { 
+                            id: currentMeta.matchId, 
+                            name: currentMeta.displayName, 
+                            poster: currentMeta.poster, 
+                            genre: currentMeta.group, 
+                            description: `Trực Tiếp Thể Thao Đỉnh Cao (M3U)${currentMeta.timing.formattedTime ? ` • Giờ đá: ${currentMeta.timing.formattedTime}` : ''}`, 
+                            timing: currentMeta.timing,
+                            streams: [] 
+                        }); 
+                    }
+                    const matchEntry = matchesMap.get(mapKey);
+
+                    // Extract commentator from parentheses e.g. (Tào Duệ), (Nguyễn Ánh)
+                    const blvMatch = currentMeta.rawName.match(/\(([^)]+)\)/);
+                    const blvName = blvMatch ? blvMatch[1].trim() : '';
+                    let streamName = blvName ? `🎙️ BLV ${blvName}` : (currentMeta.rawName.replace(currentMeta.matchName, "").trim() || 'Link Trực Tiếp');
+                    if (streamName.startsWith('🔴 [M3U]')) streamName = `🎙️ BLV Tiếng Việt`;
+
+                    let headerInject = { "User-Agent": "Mozilla/5.0" };
+                    if (line.includes("gavang")) headerInject = { "Referer": "https://gavang.tv/", "Origin": "https://gavang.tv/" }; 
+                    if (line.includes("socolive") || line.includes("vebo")) headerInject = { "Referer": "https://socolive.pro/" };
+
+                    matchEntry.streams.push({ 
+                        name: streamName.substring(0, 35), 
+                        title: `⚽ ${currentMeta.rawName}\n⚡ Luồng Phát Trực Tiếp M3U`, 
+                        url: line, 
+                        behaviorHints: { isLive: true, proxyHeaders: { request: headerInject } } 
+                    }); 
+                    currentMeta = null;
+                }
+            }
+        } catch (e) {}
+    }
+
+    // Nạp toàn bộ 81 kênh BLV Thể Thao Trực Tiếp (Gà Vàng 33, Gà Vàng 24h, Xôi Chè, Cola TV, Khán Đài TV)
+    ALL_COMMENTATOR_STREAMS.forEach(ch => {
+        matchesMap.set(ch.id, {
+            id: `match_${ch.id}`,
+            name: `🔴 [${ch.shortGroup || 'BLV'}] ${ch.name}`,
+            poster: ch.poster,
+            genre: ch.group,
+            description: `Kênh BLV ${ch.name} - Trực Tiếp Thể Thao & Bóng Đá (${ch.group})`,
+            timing: { timestamp: null, status: 'undated', formattedTime: '24/7', diffMinutes: 0 },
+            streams: [
+                {
+                    name: `🔴 [${ch.shortGroup || 'BLV'}] ${ch.name}`,
+                    title: `📺 BLV ${ch.name} (${ch.group})\n⚡ Phát Sóng Trực Tiếp`,
+                    url: ch.streamUrl,
+                    behaviorHints: { isLive: true, proxyHeaders: { request: { "User-Agent": ch.userAgent } } }
+                }
+            ]
+        });
+    });
+
+    let matches = Array.from(matchesMap.values());
+    if (matches.length === 0) { 
+        matches.push({ 
+            id: "match_error_fallback", 
+            name: "📡 Radar Đang Cập Nhật Trận Đấu", 
+            poster: "https://images.unsplash.com/photo-1508098682722-e99c43a406b2?w=500", 
+            genre: "⚽ Radar Thể Thao", 
+            description: "Các Trận Đấu Trực Tiếp thường sẽ được hệ thống lên sóng trước 30 Phút khi bóng lăn. Vui lòng trở lại sau.", 
+            timing: { timestamp: null, status: 'undated', formattedTime: '', diffMinutes: 0 },
+            streams: [] 
+        }); 
+    }
+
+    // Sắp xếp theo trình tự thời gian nghiêm ngặt: LIVE (Đang Đá) trước, tiếp theo Sắp Đá (Gần nhất -> Xa nhất)
+    matches = sortFootballMatchesChronologically(matches);
+    if (cache) cache.set("live_sports_matches_v2", matches, 150); 
+    return matches;
+};
+
+// ĐÃ CHỈNH LẠI HÀM SẮP XẾP TV CỐ TÌNH ĐƯA LINK DRM CHỨA CỜ NHẬN DIỆN LÊN ĐỈNH BẢNG!
+
+module.exports = {
+    COLA_TV_STREAMS, GAVANG_33_STREAMS, GAVANG_33_SV2_STREAMS,
+    KHANDAI_TV_STREAMS, GAVANG_24H_STREAMS, XOICHE_TV_STREAMS,
+    ALL_COMMENTATOR_STREAMS,
+    getVietnamNow, parseMatchKickoffTime, sortFootballMatchesChronologically,
+    generateFootballM3uPlaylist, fetchLiveMatches
+};

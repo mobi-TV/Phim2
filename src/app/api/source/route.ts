@@ -111,11 +111,10 @@ export async function GET(request: NextRequest) {
       sourceName: SOURCES[source].name,
       episodes: result.episodes,
     });
-  } catch (error) {
-    console.error(`Source API error for ${source}/${slug}:`, error);
+  } catch {
     return NextResponse.json(
-      { ok: false, error: 'Failed to fetch from source' },
-      { status: 500 }
+      { ok: false, source, sourceName: SOURCES[source].name, episodes: [], error: 'Source temporarily unavailable' },
+      { status: 200 }
     );
   }
 }

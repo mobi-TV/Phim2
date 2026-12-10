@@ -50,16 +50,26 @@ export async function GET(request: NextRequest) {
       offsetSec,
     });
 
+    const viCount = result.candidates.filter((c) => c.verifiedVietnamese).length;
+    const enCount = result.candidates.filter((c) => !c.verifiedVietnamese).length;
+
     return NextResponse.json({
       ok: result.candidates.length > 0,
       imdbId: result.imdbId,
+      season,
+      episode,
       count: result.candidates.length,
+      viCount,
+      enCount,
       candidates: result.candidates.map((c) => ({
         id: c.id,
         source: c.source,
         releaseName: c.releaseName,
         lang: c.lang,
         verifiedVietnamese: c.verifiedVietnamese,
+        episodeVerified: Boolean(c.episodeVerified),
+        durationSpanSec: c.durationSpanSec || 0,
+        lastCueSec: c.lastCueSec || 0,
         cueCount: c.cueCount,
         matchScore: c.matchScore,
         sampleLine: c.sampleLine,

@@ -9,6 +9,23 @@ import { useMyList } from '@/hooks/useMyList';
 import { getImageUrl, SourceType, SOURCES, fetchEpisodesFromSource } from '@/lib/api';
 import VideoPlayer, { PlayerEngine, ConcretePlayerEngine, PlayerSubtitleCue } from '@/components/VideoPlayer';
 import type { AdBreakInterval } from '@/lib/hlsAdFilter';
+import {
+  YouTubeCaptionSettings,
+  CaptionMode,
+  CaptionEdgeStyle,
+  CaptionPosition,
+  EpisodeSyncConfig,
+  DEFAULT_CAPTION_SETTINGS,
+  DEFAULT_EPISODE_SYNC,
+  FPS_SYNC_PRESETS,
+  loadCaptionSettings,
+  saveCaptionSettings,
+  loadEpisodeSync,
+  saveEpisodeSync,
+  extractSeasonAndEpisode,
+  findNearestCueWindow,
+  analyzeTrackDurationFit,
+} from '@/lib/captionSettings';
 
 interface HarvestedSubTrack {
   id: string;
@@ -16,6 +33,9 @@ interface HarvestedSubTrack {
   releaseName: string;
   lang: 'vi' | 'en';
   verifiedVietnamese: boolean;
+  episodeVerified?: boolean;
+  durationSpanSec?: number;
+  lastCueSec?: number;
   cueCount: number;
   matchScore: number;
   sampleLine: string;
@@ -167,21 +187,61 @@ export default function WatchClient({
     } catch {}
   }, []);
 
-  // Integrated HieuGaPhim AI Studio Dubbing & Auto Subtitle Harvester state
+  // Integrated HieuGaPhim AI Studio Dubbing & Bilingual YouTube Caption Harvester state
+  const [captionSettings, setCaptionSettings] = useState<YouTubeCaptionSettings>(DEFAULT_CAPTION_SETTINGS);
   const [aiDubEnabled, setAiDubEnabled] = useState(false);
   const [showAiDubPanel, setShowAiDubPanel] = useState(false);
-  const [showSubtitles, setShowSubtitles] = useState(false);
+  const [showSubtitles, setShowSubtitles] = useState(true);
   const [aiDubTrack, setAiDubTrack] = useState<HieuGaAiDubTrack | null>(null);
   const [aiDubLookupStatus, setAiDubLookupStatus] = useState<'idle' | 'loading' | 'studio' | 'tts-fallback'>('idle');
   const [subStatus, setSubStatus] = useState<'idle' | 'loading' | 'ok' | 'empty'>('idle');
   const [subTracks, setSubTracks] = useState<HarvestedSubTrack[]>([]);
-  const [selectedSubId, setSelectedSubId] = useState<string>('');
-  const [subOffset, setSubOffset] = useState<number>(0);
+  const [selectedViSubId, setSelectedViSubId] = useState<string>('');
+  const [selectedEnSubId, setSelectedEnSubId] = useState<string>('');
+  const [epSync, setEpSync] = useState<EpisodeSyncConfig>(DEFAULT_EPISODE_SYNC);
   const [aiVoices, setAiVoices] = useState<{ voiceURI: string; name: string; lang: string }[]>([]);
   const [selectedVoiceURI, setSelectedVoiceURI] = useState<string>('');
   const [aiDubRate, setAiDubRate] = useState<number>(1.4);
   const [aiDubDuckVolume, setAiDubDuckVolume] = useState<number>(0.22);
   const [activeCuePreview, setActiveCuePreview] = useState<string>('');
+  const [videoDurationSec, setVideoDurationSec] = useState<number>(0);
+  const [livePlaybackSec, setLivePlaybackSec] = useState<number>(0);
+  const lastUiClockTickRef = useRef<number>(0);
+  const harvestSeqRef = useRef<number>(0);
+  const autoPickedDurationForEpRef = useRef<string>('');
+
+  // Hydrate YouTube caption preferences from localStorage on client
+  useEffect(() => {
+    const loaded = loadCaptionSettings();
+    setCaptionSettings(loaded);
+    setShowSubtitles(loaded.mode !== 'off');
+  }, []);
+
+  const handleCaptionSettingsChange = useCallback((next: YouTubeCaptionSettings) => {
+    setCaptionSettings(next);
+    setShowSubtitles(next.mode !== 'off');
+    saveCaptionSettings(next);
+  }, []);
+
+  // Load saved per-episode sync offset & FPS ratio whenever movie or episode changes
+  useEffect(() => {
+    const loaded = loadEpisodeSync(movie.slug, selectedEpSlug);
+    setEpSync(loaded);
+    setVideoDurationSec(0);
+    setLivePlaybackSec(0);
+    autoPickedDurationForEpRef.current = '';
+  }, [movie.slug, selectedEpSlug]);
+
+  const updateEpisodeSync = useCallback(
+    (updater: (prev: EpisodeSyncConfig) => EpisodeSyncConfig) => {
+      setEpSync((prev) => {
+        const next = updater(prev);
+        saveEpisodeSync(movie.slug, selectedEpSlugRef.current, next);
+        return next;
+      });
+    },
+    [movie.slug]
+  );
 
   // 2026 HLS SSAI Ad-Guard & Anti-Drift state
   const [stripHlsAds, setStripHlsAds] = useState<boolean>(true);
@@ -252,18 +312,36 @@ export default function WatchClient({
     currentEpisode?.link_embed ||
     (isKkPhimCdn ? `https://player.phimapi.com/player/?url=${encodeURIComponent(m3u8Url)}` : '');
 
-  // Effective player engine: Auto intelligently picks ExoPlayer/ArtPlayer/Embed; switches out of Embed when AI dubbing/subtitles are enabled on HLS sources
+  const detectedSeasonEp = useMemo(
+    () =>
+      extractSeasonAndEpisode({
+        movieName: movie.name,
+        originName: movie.origin_name,
+        movieSlug: movie.slug,
+        epSlug: currentEpisode?.slug || selectedEpSlug,
+        epName: currentEpisode?.name || '',
+        isSeries: inferredMediaType === 'series',
+        episodeIndex: currentEpIndex >= 0 ? currentEpIndex : 0,
+      }),
+    [movie.name, movie.origin_name, movie.slug, currentEpisode?.slug, currentEpisode?.name, selectedEpSlug, inferredMediaType, currentEpIndex]
+  );
+  const detectedSeasonEpRef = useRef(detectedSeasonEp);
+  useEffect(() => {
+    detectedSeasonEpRef.current = detectedSeasonEp;
+  }, [detectedSeasonEp]);
+
+  // Effective player engine: Auto intelligently picks ExoPlayer/ArtPlayer/Embed; upgrades to ExoPlayer if AI dubbing is enabled on HLS
   const effectivePlayerEngine: PlayerEngine = useMemo(() => {
     if (playerEngine === 'auto') return 'auto';
     if (!m3u8Url && embedUrl) return 'embed';
-    if ((aiDubEnabled || showSubtitles) && m3u8Url && playerEngine === 'embed') {
+    if (aiDubEnabled && m3u8Url && playerEngine === 'embed') {
       return 'exo';
     }
     if (playerEngine === 'embed' && !embedUrl && m3u8Url) {
       return 'exo';
     }
     return playerEngine;
-  }, [m3u8Url, embedUrl, aiDubEnabled, showSubtitles, playerEngine]);
+  }, [m3u8Url, embedUrl, aiDubEnabled, playerEngine]);
 
   // Best available HLS alternative source when current source only offers an Iframe Embed
   const hlsAlternativeSource = useMemo(() => {
@@ -386,14 +464,14 @@ export default function WatchClient({
     };
   }, []);
 
-  // HieuGaPhim AI Studio 48kHz voiceover lookup
+  // HieuGaPhim AI Studio 48kHz voiceover lookup (using accurate season & episode detection)
   const fetchHieuGaAiDubbing = useCallback(async () => {
     setAiDubLookupStatus('loading');
     try {
-      const epNum = selectedEpSlugRef.current.replace(/\D/g, '') || '1';
+      const { episode } = detectedSeasonEpRef.current;
       const params = new URLSearchParams({
         slug: movie.slug,
-        episode: epNum,
+        episode: String(episode),
       });
       if (currentEpNameRef.current) params.set('episodeName', currentEpNameRef.current);
       if (movie.origin_name) params.set('originName', movie.origin_name);
@@ -424,60 +502,147 @@ export default function WatchClient({
     }
   }, [movie.slug, movie.origin_name, movie.name, movie.year]);
 
-  // Multi-source subtitle harvester trigger (prioritizing HieuGaPhim Official Onflix Cloud)
+  // Multi-source Bilingual (VI + EN) subtitle harvester with strict per-episode verification & race guard
   const harvestSubtitles = useCallback(async () => {
+    const seq = ++harvestSeqRef.current;
     setSubStatus('loading');
     try {
-      const epNum = selectedEpSlugRef.current.replace(/\D/g, '') || '1';
+      const { season, episode } = detectedSeasonEpRef.current;
       const params = new URLSearchParams({
         slug: movie.slug,
         type: inferredMediaType,
-        episode: epNum,
+        episode: String(episode),
       });
       if (movie.name) params.set('title', movie.name);
       if (movie.origin_name) params.set('originName', movie.origin_name);
       if (movie.year) params.set('year', String(movie.year));
       if (currentEpNameRef.current) params.set('episodeName', currentEpNameRef.current);
       if (inferredMediaType === 'series') {
-        params.set('season', '1');
+        params.set('season', String(season));
       }
 
       const res = await fetch(`/api/subtitles/harvest?${params.toString()}`);
       const data = await res.json();
+      if (seq !== harvestSeqRef.current) return;
+
       if (data?.ok && Array.isArray(data.candidates) && data.candidates.length > 0) {
-        setSubTracks(data.candidates);
-        setSelectedSubId(data.candidates[0].id);
+        const list: HarvestedSubTrack[] = data.candidates;
+        const bestVi = list.find((t) => t.lang === 'vi' || t.verifiedVietnamese) || null;
+        const bestEn = list.find((t) => t.lang === 'en' && !t.verifiedVietnamese) || null;
+        setSubTracks(list);
+        setSelectedViSubId(bestVi?.id || '');
+        setSelectedEnSubId(bestEn?.id || '');
         setSubStatus('ok');
       } else {
         setSubTracks([]);
-        setSelectedSubId('');
+        setSelectedViSubId('');
+        setSelectedEnSubId('');
         setSubStatus('empty');
       }
     } catch {
+      if (seq !== harvestSeqRef.current) return;
       setSubTracks([]);
-      setSelectedSubId('');
+      setSelectedViSubId('');
+      setSelectedEnSubId('');
       setSubStatus('empty');
     }
   }, [movie.slug, movie.name, movie.origin_name, movie.year, inferredMediaType]);
 
-  // Re-fetch HieuGaPhim AI Studio track & official subtitles when switching episode while active
+  // Auto-harvest bilingual subtitles on initial load & episode switch (clearing stale episode cues immediately)
+  const lastFetchedEpForSubRef = useRef<string>('');
   const lastFetchedEpForAiRef = useRef<string>('');
-  useEffect(() => {
-    if (!aiDubEnabled && !showSubtitles) return;
-    if (lastFetchedEpForAiRef.current === selectedEpSlug) return;
-    lastFetchedEpForAiRef.current = selectedEpSlug;
 
-    if (aiDubEnabled) {
+  useEffect(() => {
+    const epKey = `${movie.slug}::${selectedEpSlug}::S${detectedSeasonEp.season}E${detectedSeasonEp.episode}`;
+    if (lastFetchedEpForSubRef.current !== epKey) {
+      // Immediately clear previous episode's cues so episode N-1 text NEVER flashes on episode N
+      setSubTracks([]);
+      setSelectedViSubId('');
+      setSelectedEnSubId('');
+      setActiveCuePreview('');
+      setSubStatus('idle');
+    }
+
+    if (!showSubtitles && !aiDubEnabled) return;
+
+    let timer: ReturnType<typeof setTimeout> | null = null;
+    if (lastFetchedEpForSubRef.current !== epKey) {
+      lastFetchedEpForSubRef.current = epKey;
+      // Yield 350ms so HLS manifest & first video frames always get priority
+      timer = setTimeout(() => {
+        void harvestSubtitles();
+      }, 350);
+    }
+
+    if (aiDubEnabled && lastFetchedEpForAiRef.current !== epKey) {
+      lastFetchedEpForAiRef.current = epKey;
       void fetchHieuGaAiDubbing();
     }
-    if (showSubtitles || aiDubEnabled) {
-      void harvestSubtitles();
-    }
-  }, [selectedEpSlug, aiDubEnabled, showSubtitles, fetchHieuGaAiDubbing, harvestSubtitles]);
 
-  const activeSubTrack = useMemo(
-    () => subTracks.find((t) => t.id === selectedSubId) || subTracks[0] || null,
-    [subTracks, selectedSubId]
+    return () => {
+      if (timer) clearTimeout(timer);
+    };
+  }, [
+    movie.slug,
+    selectedEpSlug,
+    detectedSeasonEp.season,
+    detectedSeasonEp.episode,
+    showSubtitles,
+    aiDubEnabled,
+    harvestSubtitles,
+    fetchHieuGaAiDubbing,
+  ]);
+
+  const viSubTracks = useMemo(
+    () => subTracks.filter((t) => t.lang === 'vi' || t.verifiedVietnamese),
+    [subTracks]
+  );
+  const enSubTracks = useMemo(
+    () => subTracks.filter((t) => t.lang === 'en' && !t.verifiedVietnamese),
+    [subTracks]
+  );
+
+  const activeViSubTrack = useMemo(
+    () => viSubTracks.find((t) => t.id === selectedViSubId) || viSubTracks[0] || null,
+    [viSubTracks, selectedViSubId]
+  );
+  const activeEnSubTrack = useMemo(
+    () => enSubTracks.find((t) => t.id === selectedEnSubId) || enSubTracks[0] || null,
+    [enSubTracks, selectedEnSubId]
+  );
+
+  // Smart Episode Duration Auto-Verification: when video duration becomes known, if current VI track has severe
+  // duration mismatch (wrong cut/episode), automatically swap to a verified duration-matching candidate once per episode
+  useEffect(() => {
+    if (videoDurationSec < 180 || viSubTracks.length < 2 || !activeViSubTrack) return;
+    const epKey = `${movie.slug}::${selectedEpSlug}`;
+    if (autoPickedDurationForEpRef.current === epKey) return;
+
+    const currentFit = analyzeTrackDurationFit(activeViSubTrack.cues, videoDurationSec);
+    if (currentFit.status === 'mismatch') {
+      const better = viSubTracks.find(
+        (tr) => tr.id !== activeViSubTrack.id && analyzeTrackDurationFit(tr.cues, videoDurationSec).status === 'good'
+      );
+      if (better) {
+        autoPickedDurationForEpRef.current = epKey;
+        setSelectedViSubId(better.id);
+      }
+    } else if (currentFit.status === 'good') {
+      autoPickedDurationForEpRef.current = epKey;
+    }
+  }, [videoDurationSec, viSubTracks, activeViSubTrack, movie.slug, selectedEpSlug]);
+
+  const activeTrackDurationFit = useMemo(
+    () => analyzeTrackDurationFit(activeViSubTrack?.cues || [], videoDurationSec),
+    [activeViSubTrack, videoDurationSec]
+  );
+
+  const nearbyAnchorCues = useMemo(
+    () =>
+      showAiDubPanel && activeViSubTrack?.cues?.length
+        ? findNearestCueWindow(activeViSubTrack.cues, livePlaybackSec, epSync.viOffset, epSync.fpsRatio, 1)
+        : [],
+    [showAiDubPanel, activeViSubTrack, livePlaybackSec, epSync.viOffset, epSync.fpsRatio]
   );
 
   const handleToggleAiDub = () => {
@@ -485,26 +650,31 @@ export default function WatchClient({
     setAiDubEnabled(next);
     if (next) {
       setShowAiDubPanel(true);
-      setShowSubtitles(true);
-      if (m3u8Url && playerEngine === 'embed') handleSelectEngine('artplayer');
-      lastFetchedEpForAiRef.current = selectedEpSlug;
+      if (captionSettings.mode === 'off') {
+        handleCaptionSettingsChange({ ...captionSettings, mode: 'bilingual' });
+      }
+      if (m3u8Url && playerEngine === 'embed') handleSelectEngine('exo');
+      const epKey = `${movie.slug}::${selectedEpSlug}::S${detectedSeasonEp.season}E${detectedSeasonEp.episode}`;
+      lastFetchedEpForAiRef.current = epKey;
       void fetchHieuGaAiDubbing();
       if (subStatus === 'idle' || subStatus === 'empty') {
+        lastFetchedEpForSubRef.current = epKey;
         void harvestSubtitles();
       }
     }
   };
 
-  const handleToggleSubtitles = () => {
-    const next = !showSubtitles;
-    setShowSubtitles(next);
-    if (next) {
+  const handleToggleSubtitlesPanel = () => {
+    if (!showSubtitles) {
+      const restoredMode: CaptionMode = captionSettings.mode === 'off' ? 'bilingual' : captionSettings.mode;
+      handleCaptionSettingsChange({ ...captionSettings, mode: restoredMode });
       setShowAiDubPanel(true);
-      if (m3u8Url && playerEngine === 'embed') handleSelectEngine('artplayer');
-      lastFetchedEpForAiRef.current = selectedEpSlug;
       if (subStatus === 'idle' || subStatus === 'empty') {
+        lastFetchedEpForSubRef.current = `${movie.slug}::${selectedEpSlug}::S${detectedSeasonEp.season}E${detectedSeasonEp.episode}`;
         void harvestSubtitles();
       }
+    } else {
+      setShowAiDubPanel((v) => !v);
     }
   };
 
@@ -797,11 +967,18 @@ export default function WatchClient({
     }
   }, [hasNextEpisode, currentEpIndex, serverEpisodes]);
 
-  // Watch history update (throttled to every 5s to avoid re-render churn during playback)
+  // Watch history & throttled duration/clock update (avoids re-render churn during playback)
   const handleTimeUpdate = useCallback(
     (time: number, dur: number) => {
       latestRawTimeRef.current = time;
       const now = Date.now();
+      if (dur > 0 && Math.abs(dur - videoDurationSec) > 3) {
+        setVideoDurationSec(dur);
+      }
+      if (now - lastUiClockTickRef.current >= 1000) {
+        lastUiClockTickRef.current = now;
+        setLivePlaybackSec(time);
+      }
       if (now - lastHistorySaveAtRef.current < 5000) return;
       lastHistorySaveAtRef.current = now;
       if (currentEpisode) {
@@ -818,7 +995,7 @@ export default function WatchClient({
         });
       }
     },
-    [movie, currentEpisode, activeServerIndex, addToHistory]
+    [movie, currentEpisode, activeServerIndex, addToHistory, videoDurationSec]
   );
 
   // Auto-record history on episode load
@@ -1110,12 +1287,17 @@ export default function WatchClient({
               episodeName={currentEpisode?.name || 'Tập 01'}
               posterUrl={getImageUrl(movie.thumb_url || movie.poster_url || '')}
               initialTime={initialTime}
-              subtitleCues={activeSubTrack?.cues || []}
-              subtitleOffset={subOffset}
+              subtitleCues={activeViSubTrack?.cues || []}
+              secondarySubtitleCues={activeEnSubTrack?.cues || []}
+              subtitleOffset={epSync.viOffset}
+              secondarySubtitleOffset={epSync.enOffset}
+              subtitleFpsRatio={epSync.fpsRatio}
               showSubtitles={showSubtitles}
+              captionSettings={captionSettings}
+              onCaptionSettingsChange={handleCaptionSettingsChange}
               aiDubEnabled={aiDubEnabled}
               aiDubAudioUrl={aiDubTrack?.available ? aiDubTrack.audioUrl : ''}
-              aiDubDelay={(aiDubTrack?.delay || 0) + subOffset}
+              aiDubDelay={(aiDubTrack?.delay || 0) + epSync.viOffset}
               aiDubAdOffset={aiDubTrack?.adOffset || 0}
               aiDubAdStart={aiDubTrack?.adStart || 0}
               aiDubStudioVoice={aiDubTrack?.voice || ''}
@@ -1316,9 +1498,9 @@ export default function WatchClient({
 
             <button
               type="button"
-              onClick={handleToggleSubtitles}
+              onClick={handleToggleSubtitlesPanel}
               style={{
-                background: showSubtitles ? 'rgba(14, 165, 233, 0.2)' : 'rgba(255,255,255,0.06)',
+                background: showSubtitles ? 'rgba(14, 165, 233, 0.22)' : 'rgba(255,255,255,0.06)',
                 border: '1px solid ' + (showSubtitles ? '#38bdf8' : 'rgba(255,255,255,0.12)'),
                 color: showSubtitles ? '#38bdf8' : '#d4d4d8',
                 padding: '5px 11px',
@@ -1331,8 +1513,17 @@ export default function WatchClient({
                 gap: '6px',
               }}
             >
-              <i className="fas fa-closed-captioning"></i>
-              <span>Phụ đề{subTracks.length > 0 ? ` (${subTracks.length})` : ''}</span>
+              <i className={`fas ${subStatus === 'loading' ? 'fa-spinner fa-spin' : 'fa-closed-captioning'}`}></i>
+              <span>
+                {captionSettings.mode === 'bilingual'
+                  ? 'CC Song ngữ (VI+EN)'
+                  : captionSettings.mode === 'vi'
+                  ? 'CC Tiếng Việt'
+                  : captionSettings.mode === 'en'
+                  ? 'CC Tiếng Anh'
+                  : 'Phụ đề rời'}
+                {subTracks.length > 0 ? ` · ${viSubTracks.length}VI/${enSubTracks.length}EN` : ''}
+              </span>
             </button>
           </div>
 
@@ -1411,16 +1602,31 @@ export default function WatchClient({
               <div style={{ display: 'flex', alignItems: 'center', gap: '10px', flexWrap: 'wrap' }}>
                 <i className="fas fa-wand-magic-sparkles" style={{ color: '#a78bfa' }}></i>
                 <strong style={{ fontSize: '0.92rem', color: '#fff' }}>
-                  Thuyết minh AI &amp; Bộ cào phụ đề tự động (HieuGaPhim)
+                  Phụ đề Song ngữ YouTube Caption &amp; Thuyết minh AI
                 </strong>
+                {inferredMediaType === 'series' && (
+                  <span
+                    style={{
+                      background: 'rgba(14, 165, 233, 0.2)',
+                      border: '1px solid rgba(56, 189, 248, 0.4)',
+                      color: '#7dd3fc',
+                      padding: '2px 8px',
+                      borderRadius: '5px',
+                      fontSize: '0.7rem',
+                      fontWeight: 800,
+                    }}
+                  >
+                    Phần {detectedSeasonEp.season} · Tập {detectedSeasonEp.episode}
+                  </span>
+                )}
                 <span style={{ fontSize: '0.75rem', color: '#c4b5fd' }}>
                   {subStatus === 'loading'
-                    ? 'Đang cào phụ đề từ HieuGaPhim, Film4K, Subf2m, YIFYSubtitles, SubtitleCat, OpenSubtitles v3...'
+                    ? 'Đang cào song ngữ Việt + Anh từ HieuGaPhim, Film4K, Subf2m, YIFY, SubtitleCat, OpenSubtitles v3...'
                     : subStatus === 'ok'
-                    ? `Đã cào ${subTracks.length} bản phụ đề (${activeSubTrack?.source || ''} • ${activeSubTrack?.cueCount || 0} dòng thoại)`
+                    ? `Đã cào ${viSubTracks.length} bản Việt & ${enSubTracks.length} bản Anh${activeViSubTrack ? ` (${activeViSubTrack.source} • ${activeViSubTrack.cueCount} dòng)` : ''}`
                     : subStatus === 'empty'
-                    ? 'Chưa tìm thấy phụ đề rời cho tập này'
-                    : 'Bấm cào phụ đề để bắt đầu'}
+                    ? 'Chưa tìm thấy phụ đề rời chuẩn cho tập này'
+                    : 'Đang chuẩn bị kho phụ đề song ngữ...'}
                 </span>
               </div>
 
@@ -1689,16 +1895,153 @@ export default function WatchClient({
               </div>
             )}
 
-            <div style={{ display: 'flex', flexWrap: 'wrap', gap: '12px', alignItems: 'center' }}>
-              {/* Harvested Subtitle Candidate Switcher */}
-              <div style={{ display: 'flex', alignItems: 'center', gap: '8px', flex: '1 1 260px' }}>
-                <span style={{ fontSize: '0.78rem', color: '#a1a1aa', whiteSpace: 'nowrap', fontWeight: 600 }}>
-                  Bản phụ đề:
+            {/* Bilingual YouTube Caption Mode & Quick Style Strip */}
+            <div
+              style={{
+                display: 'flex',
+                flexWrap: 'wrap',
+                alignItems: 'center',
+                justifyContent: 'space-between',
+                gap: '10px',
+                padding: '10px 13px',
+                borderRadius: '8px',
+                background: 'rgba(14, 165, 233, 0.08)',
+                border: '1px solid rgba(56, 189, 248, 0.25)',
+                fontSize: '0.76rem',
+              }}
+            >
+              <div style={{ display: 'flex', alignItems: 'center', gap: '6px', flexWrap: 'wrap' }}>
+                <span style={{ color: '#7dd3fc', fontWeight: 800, marginRight: 2 }}>
+                  <i className="fas fa-closed-captioning" style={{ marginRight: 5 }}></i>
+                  Hiển thị:
+                </span>
+                {(
+                  [
+                    { id: 'bilingual', label: 'Song ngữ VI + EN' },
+                    { id: 'vi', label: 'Chỉ Tiếng Việt' },
+                    { id: 'en', label: 'Chỉ Tiếng Anh' },
+                    { id: 'off', label: 'Tắt phụ đề rời' },
+                  ] as { id: CaptionMode; label: string }[]
+                ).map((m) => (
+                  <button
+                    key={m.id}
+                    type="button"
+                    onClick={() => handleCaptionSettingsChange({ ...captionSettings, mode: m.id })}
+                    style={{
+                      padding: '4px 9px',
+                      borderRadius: '5px',
+                      fontSize: '0.73rem',
+                      fontWeight: 700,
+                      cursor: 'pointer',
+                      border: '1px solid ' + (captionSettings.mode === m.id ? '#38bdf8' : 'rgba(255,255,255,0.14)'),
+                      background: captionSettings.mode === m.id ? 'rgba(14, 165, 233, 0.35)' : 'rgba(255,255,255,0.05)',
+                      color: captionSettings.mode === m.id ? '#f0f9ff' : '#cbd5e1',
+                    }}
+                  >
+                    {m.label}
+                  </button>
+                ))}
+              </div>
+
+              {/* YouTube Caption Appearance Quick Controls */}
+              <div style={{ display: 'flex', alignItems: 'center', gap: '8px', flexWrap: 'wrap' }}>
+                <div style={{ display: 'inline-flex', alignItems: 'center', gap: '4px' }}>
+                  <span style={{ color: '#94a3b8', fontWeight: 600 }}>Cỡ chữ:</span>
+                  {[75, 100, 125, 150, 180].map((sz) => (
+                    <button
+                      key={sz}
+                      type="button"
+                      onClick={() => handleCaptionSettingsChange({ ...captionSettings, fontSize: sz })}
+                      style={{
+                        padding: '2px 6px',
+                        borderRadius: '4px',
+                        fontSize: '0.7rem',
+                        fontWeight: 700,
+                        cursor: 'pointer',
+                        border: '1px solid ' + (captionSettings.fontSize === sz ? '#38bdf8' : 'rgba(255,255,255,0.12)'),
+                        background: captionSettings.fontSize === sz ? 'rgba(14, 165, 233, 0.32)' : 'rgba(255,255,255,0.05)',
+                        color: '#fff',
+                      }}
+                    >
+                      {sz}%
+                    </button>
+                  ))}
+                </div>
+
+                <select
+                  aria-label="Kiểu viền phụ đề"
+                  value={captionSettings.edgeStyle}
+                  onChange={(e) =>
+                    handleCaptionSettingsChange({ ...captionSettings, edgeStyle: e.target.value as CaptionEdgeStyle })
+                  }
+                  style={{
+                    background: 'rgba(10,10,16,0.9)',
+                    border: '1px solid rgba(255,255,255,0.16)',
+                    color: '#fff',
+                    padding: '3px 7px',
+                    borderRadius: '5px',
+                    fontSize: '0.72rem',
+                  }}
+                >
+                  <option value="drop-shadow">Viền: Bóng đổ</option>
+                  <option value="outline">Viền: Nét đen</option>
+                  <option value="raised">Viền: Nổi 3D</option>
+                  <option value="none">Không viền</option>
+                </select>
+
+                <select
+                  aria-label="Vị trí phụ đề"
+                  value={captionSettings.position}
+                  onChange={(e) =>
+                    handleCaptionSettingsChange({ ...captionSettings, position: e.target.value as CaptionPosition })
+                  }
+                  style={{
+                    background: 'rgba(10,10,16,0.9)',
+                    border: '1px solid rgba(255,255,255,0.16)',
+                    color: '#fff',
+                    padding: '3px 7px',
+                    borderRadius: '5px',
+                    fontSize: '0.72rem',
+                  }}
+                >
+                  <option value="low">Vị trí: Dưới thấp</option>
+                  <option value="mid">Vị trí: Nâng nhẹ</option>
+                  <option value="high">Vị trí: Cao</option>
+                </select>
+
+                <select
+                  aria-label="Độ mờ nền phụ đề"
+                  value={captionSettings.bgOpacity}
+                  onChange={(e) =>
+                    handleCaptionSettingsChange({ ...captionSettings, bgOpacity: Number(e.target.value) })
+                  }
+                  style={{
+                    background: 'rgba(10,10,16,0.9)',
+                    border: '1px solid rgba(255,255,255,0.16)',
+                    color: '#fff',
+                    padding: '3px 7px',
+                    borderRadius: '5px',
+                    fontSize: '0.72rem',
+                  }}
+                >
+                  <option value={0}>Nền: Trong suốt 0%</option>
+                  <option value={0.45}>Nền: Mờ 45%</option>
+                  <option value={0.78}>Nền: Chuẩn YT 78%</option>
+                  <option value={0.95}>Nền: Đậm 95%</option>
+                </select>
+              </div>
+            </div>
+
+            {/* Dual Track Pickers: Vietnamese + English */}
+            <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(260px, 1fr))', gap: '10px' }}>
+              <div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
+                <span style={{ fontSize: '0.76rem', color: '#e4e4e7', whiteSpace: 'nowrap', fontWeight: 700 }}>
+                  🇻🇳 Phụ đề Việt:
                 </span>
                 <select
-                  value={selectedSubId}
-                  onChange={(e) => setSelectedSubId(e.target.value)}
-                  disabled={subTracks.length === 0}
+                  value={activeViSubTrack?.id || ''}
+                  onChange={(e) => setSelectedViSubId(e.target.value)}
+                  disabled={viSubTracks.length === 0}
                   style={{
                     flex: 1,
                     background: 'rgba(10, 10, 16, 0.9)',
@@ -1706,27 +2049,280 @@ export default function WatchClient({
                     color: '#fff',
                     padding: '6px 10px',
                     borderRadius: '6px',
-                    fontSize: '0.78rem',
-                    minWidth: '180px',
+                    fontSize: '0.76rem',
+                    minWidth: '160px',
                   }}
                 >
-                  {subTracks.length === 0 ? (
-                    <option value="">Chưa có phụ đề</option>
+                  {viSubTracks.length === 0 ? (
+                    <option value="">Chưa có phụ đề Việt cho tập này</option>
                   ) : (
-                    subTracks.map((tr) => (
+                    viSubTracks.map((tr) => (
                       <option key={tr.id} value={tr.id}>
-                        {tr.verifiedVietnamese ? '🇻🇳' : '🇬🇧'} {tr.source} • {tr.matchScore}% ({tr.cueCount} dòng)
-                        {tr.releaseName ? ` - ${tr.releaseName.slice(0, 30)}` : ''}
+                        {tr.episodeVerified ? '✓ ' : ''}
+                        {tr.source} • {tr.matchScore}% ({tr.cueCount} dòng
+                        {tr.lastCueSec ? ` · ${Math.round(tr.lastCueSec / 60)}p` : ''})
+                        {tr.releaseName ? ` - ${tr.releaseName.slice(0, 26)}` : ''}
                       </option>
                     ))
                   )}
                 </select>
               </div>
 
+              <div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
+                <span style={{ fontSize: '0.76rem', color: '#fde68a', whiteSpace: 'nowrap', fontWeight: 700 }}>
+                  🇬🇧 Phụ đề Anh:
+                </span>
+                <select
+                  value={activeEnSubTrack?.id || ''}
+                  onChange={(e) => setSelectedEnSubId(e.target.value)}
+                  disabled={enSubTracks.length === 0}
+                  style={{
+                    flex: 1,
+                    background: 'rgba(10, 10, 16, 0.9)',
+                    border: '1px solid rgba(253, 230, 138, 0.25)',
+                    color: '#fff',
+                    padding: '6px 10px',
+                    borderRadius: '6px',
+                    fontSize: '0.76rem',
+                    minWidth: '160px',
+                  }}
+                >
+                  {enSubTracks.length === 0 ? (
+                    <option value="">Chưa có phụ đề Anh rời cho tập này</option>
+                  ) : (
+                    enSubTracks.map((tr) => (
+                      <option key={tr.id} value={tr.id}>
+                        {tr.episodeVerified ? '✓ ' : ''}
+                        {tr.source} • {tr.matchScore}% ({tr.cueCount} dòng
+                        {tr.lastCueSec ? ` · ${Math.round(tr.lastCueSec / 60)}p` : ''})
+                        {tr.releaseName ? ` - ${tr.releaseName.slice(0, 26)}` : ''}
+                      </option>
+                    ))
+                  )}
+                </select>
+              </div>
+            </div>
+
+            {/* Smart Per-Episode Timeline Alignment Engine (Duration/FPS Check + Independent VI/EN Offset + 1-Click Dialogue Anchor Snap) */}
+            <div
+              style={{
+                display: 'flex',
+                flexDirection: 'column',
+                gap: '9px',
+                padding: '10px 13px',
+                borderRadius: '8px',
+                background: 'rgba(15, 23, 42, 0.6)',
+                border: '1px solid rgba(148, 163, 184, 0.2)',
+                fontSize: '0.75rem',
+              }}
+            >
+              <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', flexWrap: 'wrap', gap: '8px' }}>
+                <div style={{ display: 'flex', alignItems: 'center', gap: '8px', flexWrap: 'wrap' }}>
+                  <span style={{ color: '#e2e8f0', fontWeight: 800 }}>
+                    <i className="fas fa-crosshairs" style={{ color: '#38bdf8', marginRight: 5 }}></i>
+                    Khớp timeline riêng cho {currentEpisode?.name || `Tập ${detectedSeasonEp.episode}`}:
+                  </span>
+                  {activeTrackDurationFit.status === 'good' && activeTrackDurationFit.message && (
+                    <span
+                      style={{
+                        background: 'rgba(16, 185, 129, 0.18)',
+                        border: '1px solid rgba(52, 211, 153, 0.4)',
+                        color: '#6ee7b7',
+                        padding: '2px 8px',
+                        borderRadius: '5px',
+                        fontSize: '0.7rem',
+                        fontWeight: 700,
+                      }}
+                    >
+                      ✓ {activeTrackDurationFit.message}
+                    </span>
+                  )}
+                  {activeTrackDurationFit.status === 'fps-23to25' && (
+                    <button
+                      type="button"
+                      onClick={() =>
+                        updateEpisodeSync((prev) => ({
+                          ...prev,
+                          fpsRatio: activeTrackDurationFit.suggestedFpsRatio,
+                        }))
+                      }
+                      style={{
+                        background: 'rgba(245, 158, 11, 0.22)',
+                        border: '1px solid rgba(251, 191, 36, 0.55)',
+                        color: '#fde68a',
+                        padding: '2px 9px',
+                        borderRadius: '5px',
+                        fontSize: '0.7rem',
+                        fontWeight: 800,
+                        cursor: 'pointer',
+                      }}
+                    >
+                      ⚡ {activeTrackDurationFit.message}
+                    </button>
+                  )}
+                  {activeTrackDurationFit.status === 'mismatch' && (
+                    <span
+                      style={{
+                        background: 'rgba(239, 68, 68, 0.2)',
+                        border: '1px solid rgba(248, 113, 113, 0.45)',
+                        color: '#fca5a5',
+                        padding: '2px 8px',
+                        borderRadius: '5px',
+                        fontSize: '0.7rem',
+                        fontWeight: 700,
+                      }}
+                    >
+                      ⚠ {activeTrackDurationFit.message}
+                    </span>
+                  )}
+                </div>
+
+                {/* FPS Ratio Presets */}
+                <div style={{ display: 'flex', alignItems: 'center', gap: '4px', flexWrap: 'wrap' }}>
+                  <span style={{ color: '#94a3b8', fontWeight: 600 }}>Tỉ lệ FPS:</span>
+                  {FPS_SYNC_PRESETS.map((preset) => {
+                    const isPicked = Math.abs(epSync.fpsRatio - preset.ratio) < 0.002;
+                    return (
+                      <button
+                        key={preset.label}
+                        type="button"
+                        title={preset.desc}
+                        onClick={() => updateEpisodeSync((prev) => ({ ...prev, fpsRatio: preset.ratio }))}
+                        style={{
+                          padding: '3px 7px',
+                          borderRadius: '4px',
+                          fontSize: '0.7rem',
+                          fontWeight: 700,
+                          cursor: 'pointer',
+                          border: '1px solid ' + (isPicked ? '#38bdf8' : 'rgba(255,255,255,0.12)'),
+                          background: isPicked ? 'rgba(14, 165, 233, 0.32)' : 'rgba(255,255,255,0.05)',
+                          color: '#fff',
+                        }}
+                      >
+                        {preset.label}
+                      </button>
+                    );
+                  })}
+                </div>
+              </div>
+
+              {/* Independent Fine Sync Offsets for VI & EN (saved per episode) */}
+              <div style={{ display: 'flex', flexWrap: 'wrap', gap: '14px', alignItems: 'center' }}>
+                <div style={{ display: 'flex', alignItems: 'center', gap: '5px', flexWrap: 'wrap' }}>
+                  <span style={{ color: '#e4e4e7', fontWeight: 700 }}>
+                    🇻🇳 Lệch Việt ({epSync.viOffset >= 0 ? `+${epSync.viOffset.toFixed(1)}s` : `${epSync.viOffset.toFixed(1)}s`}):
+                  </span>
+                  {[-2.5, -0.5, 0, 0.5, 2.5].map((delta) => (
+                    <button
+                      key={`vi-${delta}`}
+                      type="button"
+                      onClick={() =>
+                        updateEpisodeSync((prev) => ({
+                          ...prev,
+                          viOffset: delta === 0 ? 0 : +(prev.viOffset + delta).toFixed(1),
+                        }))
+                      }
+                      style={{
+                        padding: '3px 7px',
+                        borderRadius: '4px',
+                        fontSize: '0.71rem',
+                        fontWeight: 700,
+                        cursor: 'pointer',
+                        border: '1px solid rgba(255,255,255,0.12)',
+                        background: delta === 0 ? 'rgba(255,255,255,0.14)' : 'rgba(255,255,255,0.05)',
+                        color: '#e4e4e7',
+                      }}
+                    >
+                      {delta === 0 ? '0s' : delta > 0 ? `+${delta}s` : `${delta}s`}
+                    </button>
+                  ))}
+                </div>
+
+                {enSubTracks.length > 0 && (
+                  <div style={{ display: 'flex', alignItems: 'center', gap: '5px', flexWrap: 'wrap' }}>
+                    <span style={{ color: '#fde68a', fontWeight: 700 }}>
+                      🇬🇧 Lệch Anh ({epSync.enOffset >= 0 ? `+${epSync.enOffset.toFixed(1)}s` : `${epSync.enOffset.toFixed(1)}s`}):
+                    </span>
+                    {[-2.5, -0.5, 0, 0.5, 2.5].map((delta) => (
+                      <button
+                        key={`en-${delta}`}
+                        type="button"
+                        onClick={() =>
+                          updateEpisodeSync((prev) => ({
+                            ...prev,
+                            enOffset: delta === 0 ? 0 : +(prev.enOffset + delta).toFixed(1),
+                          }))
+                        }
+                        style={{
+                          padding: '3px 7px',
+                          borderRadius: '4px',
+                          fontSize: '0.71rem',
+                          fontWeight: 700,
+                          cursor: 'pointer',
+                          border: '1px solid rgba(253,230,138,0.2)',
+                          background: delta === 0 ? 'rgba(253,230,138,0.16)' : 'rgba(255,255,255,0.05)',
+                          color: '#fef3c7',
+                        }}
+                      >
+                        {delta === 0 ? '0s' : delta > 0 ? `+${delta}s` : `${delta}s`}
+                      </button>
+                    ))}
+                  </div>
+                )}
+              </div>
+
+              {/* 1-Click Dialogue Anchor Snap ("Bấm đúng câu nhân vật vừa nói để khớp 100%") */}
+              {nearbyAnchorCues.length > 0 && (
+                <div style={{ display: 'flex', flexDirection: 'column', gap: '5px', paddingTop: '6px', borderTop: '1px solid rgba(255,255,255,0.07)' }}>
+                  <span style={{ fontSize: '0.71rem', color: '#94a3b8', fontWeight: 600 }}>
+                    <i className="fas fa-bullseye" style={{ color: '#34d399', marginRight: 5 }}></i>
+                    Khớp tức thì 1 chạm — bấm vào đúng câu nhân vật vừa nói để khóa timeline tập này:
+                  </span>
+                  <div style={{ display: 'flex', flexWrap: 'wrap', gap: '6px' }}>
+                    {nearbyAnchorCues.map(({ index, cue }) => (
+                      <button
+                        key={`anchor-${index}`}
+                        type="button"
+                        onClick={() => {
+                          const nowSec = latestRawTimeRef.current;
+                          const nextViOffset = +(nowSec * (epSync.fpsRatio || 1) - cue.startSec).toFixed(1);
+                          const deltaShift = nextViOffset - epSync.viOffset;
+                          updateEpisodeSync((prev) => ({
+                            ...prev,
+                            viOffset: nextViOffset,
+                            enOffset: +(prev.enOffset + deltaShift).toFixed(1),
+                          }));
+                        }}
+                        style={{
+                          background: 'rgba(16, 185, 129, 0.12)',
+                          border: '1px solid rgba(52, 211, 153, 0.3)',
+                          color: '#d1fae5',
+                          padding: '4px 9px',
+                          borderRadius: '6px',
+                          fontSize: '0.72rem',
+                          cursor: 'pointer',
+                          textAlign: 'left',
+                          maxWidth: '320px',
+                          overflow: 'hidden',
+                          textOverflow: 'ellipsis',
+                          whiteSpace: 'nowrap',
+                        }}
+                        title={`Khớp câu "${cue.text}" vào đúng giây hiện tại`}
+                      >
+                        “{cue.text.replace(/\s+/g, ' ').slice(0, 48)}”
+                      </button>
+                    ))}
+                  </div>
+                </div>
+              )}
+            </div>
+
+            {/* AI Dubbing Voice / Speed / Ducking Row */}
+            <div style={{ display: 'flex', flexWrap: 'wrap', gap: '12px', alignItems: 'center' }}>
               {/* Voice Selector */}
               <div style={{ display: 'flex', alignItems: 'center', gap: '8px', flex: '1 1 210px' }}>
                 <span style={{ fontSize: '0.78rem', color: '#a1a1aa', whiteSpace: 'nowrap', fontWeight: 600 }}>
-                  Giọng đọc:
+                  Giọng đọc AI:
                 </span>
                 <select
                   value={selectedVoiceURI}
@@ -1757,7 +2353,7 @@ export default function WatchClient({
 
               {/* Speed */}
               <div style={{ display: 'flex', alignItems: 'center', gap: '6px' }}>
-                <span style={{ fontSize: '0.78rem', color: '#a1a1aa', fontWeight: 600 }}>Tốc độ:</span>
+                <span style={{ fontSize: '0.78rem', color: '#a1a1aa', fontWeight: 600 }}>Tốc độ AI:</span>
                 {[1.0, 1.2, 1.4, 1.6].map((r) => (
                   <button
                     key={r}
@@ -1802,32 +2398,6 @@ export default function WatchClient({
                   </button>
                 ))}
               </div>
-
-              {/* Subtitle Time-Sync Offset */}
-              <div style={{ display: 'flex', alignItems: 'center', gap: '5px' }}>
-                <span style={{ fontSize: '0.78rem', color: '#a1a1aa', fontWeight: 600 }}>
-                  Đồng bộ ({subOffset >= 0 ? `+${subOffset.toFixed(1)}s` : `${subOffset.toFixed(1)}s`}):
-                </span>
-                {[-2.5, -0.5, 0, 0.5, 2.5].map((delta) => (
-                  <button
-                    key={delta}
-                    type="button"
-                    onClick={() => setSubOffset((prev) => (delta === 0 ? 0 : +(prev + delta).toFixed(1)))}
-                    style={{
-                      padding: '4px 7px',
-                      borderRadius: '5px',
-                      fontSize: '0.72rem',
-                      fontWeight: 700,
-                      cursor: 'pointer',
-                      border: '1px solid rgba(255,255,255,0.12)',
-                      background: delta === 0 ? 'rgba(255,255,255,0.12)' : 'rgba(255,255,255,0.05)',
-                      color: '#e4e4e7',
-                    }}
-                  >
-                    {delta === 0 ? '0s' : delta > 0 ? `+${delta}s` : `${delta}s`}
-                  </button>
-                ))}
-              </div>
             </div>
 
             {activeCuePreview && (
@@ -1841,7 +2411,7 @@ export default function WatchClient({
                   borderLeft: '3px solid #a78bfa',
                 }}
               >
-                <span style={{ opacity: 0.7, marginRight: 6 }}>Đang đọc:</span>
+                <span style={{ opacity: 0.7, marginRight: 6 }}>Đang hiển thị:</span>
                 {activeCuePreview}
               </div>
             )}

@@ -136,13 +136,19 @@ export function slimMovieCard(movie: MovieItem, keepShortContent = false): Movie
     typeof movie.rating === 'number' && movie.rating > 0 ? Math.round(movie.rating * 10) / 10 : undefined;
   const voteCount =
     typeof movie.voteCount === 'number' && movie.voteCount > 0 ? movie.voteCount : undefined;
+  const rawPoster = (movie.poster_url || '').trim();
+  const rawThumb = (movie.thumb_url || '').trim();
+  const posterIsReal = Boolean(rawPoster && !rawPoster.includes('placehold.co'));
+  const thumbIsReal = Boolean(rawThumb && !rawThumb.includes('placehold.co'));
+  const resolvedPoster = posterIsReal ? rawPoster : thumbIsReal ? rawThumb : rawPoster;
+  const resolvedThumb = thumbIsReal ? rawThumb : posterIsReal ? rawPoster : rawThumb;
   return {
     _id: movie._id || movie.slug,
     name: movie.name || '',
     slug: movie.slug || '',
     origin_name: movie.origin_name || '',
-    poster_url: movie.poster_url || '',
-    thumb_url: movie.thumb_url || '',
+    poster_url: resolvedPoster,
+    thumb_url: resolvedThumb,
     year: movie.year,
     quality: movie.quality || '',
     lang: movie.lang || '',
@@ -167,16 +173,41 @@ export function slimMovieCard(movie: MovieItem, keepShortContent = false): Movie
   };
 }
 
+const PROXY_POSTER_HOSTS = new Set([
+  'vsmov.com',
+  'www.vsmov.com',
+  'img.nguonc.com',
+  'phim.nguonc.com',
+  'img.phimhay.lat',
+]);
+
+function maybeProxyImageUrl(url: string): string {
+  if (!url || url.startsWith('/api/img')) return url;
+  try {
+    const parsed = new URL(url);
+    if (PROXY_POSTER_HOSTS.has(parsed.hostname.toLowerCase())) {
+      return `/api/img?u=${encodeURIComponent(url)}`;
+    }
+  } catch {}
+  return url;
+}
+
 export function getImageUrl(path: unknown, source: SourceType = 'nguonc'): string {
   if (!path || typeof path !== 'string') return 'https://placehold.co/300x450/141414/e50914?text=NUI+PHIM';
   const safePath = path.trim();
   if (!safePath) return 'https://placehold.co/300x450/141414/e50914?text=NUI+PHIM';
-  if (safePath.startsWith('http://') || safePath.startsWith('https://')) {
+  if (safePath.startsWith('/api/img')) {
     return safePath;
+  }
+  if (safePath.startsWith('http://') || safePath.startsWith('https://')) {
+    return maybeProxyImageUrl(safePath);
   }
   const clean = safePath.replace(/^\//, '');
   if (clean.startsWith('public/images/') || clean.startsWith('images/Post/') || clean.startsWith('images/Film/')) {
-    return `https://phim.nguonc.com/public/${clean.replace(/^public\//, '')}`;
+    return maybeProxyImageUrl(`https://phim.nguonc.com/public/${clean.replace(/^public\//, '')}`);
+  }
+  if (source === 'vsmov') {
+    return maybeProxyImageUrl(`https://vsmov.com/storage/images/${clean}`);
   }
   // All relative paths from KKPhim/OPhim use phimimg.com
   return `https://phimimg.com/${clean}`;
@@ -585,24 +616,57 @@ export async function getKnownAnimeCatalog(): Promise<{
   animeTitleKeys: Set<string>;
   animeMovies: MovieItem[];
 }> {
-  const [kk1, kk2] = await Promise.all([
-    fetchRaw<any>('https://phimapi.com/v1/api/danh-sach/hoat-hinh?page=1&limit=48'),
-    fetchRaw<any>('https://phimapi.com/v1/api/danh-sach/hoat-hinh?page=2&limit=48'),
+  const [kk1, kk2, nc1, vs1, f4k1] = await Promise.all([
+    fetchRaw<any>('https://phimapi.com/v1/api/danh-sach/hoat-hinh?page=1&limit=48', 180, 3200),
+    fetchRaw<any>('https://phimapi.com/v1/api/danh-sach/hoat-hinh?page=2&limit=48', 180, 3200),
+    fetchRaw<any>('https://phim.nguonc.com/api/films/danh-sach/hoat-hinh?page=1', 180, 3200),
+    fetchRaw<any>('https://vsmov.com/api/danh-sach/hoat-hinh?page=1', 180, 3200),
+    fetchRaw<any>('https://fiml4k.fun/api/home?page=1', 180, 3400, {
+      Referer: 'https://fiml4k.fun/',
+      Origin: 'https://fiml4k.fun',
+    }),
   ]);
 
+  const batches: { source: SourceType; items: MovieItem[] }[] = [];
   const kkItems: MovieItem[] = filterSafeMovies(
-    [
-      ...(kk1?.data?.items || []),
-      ...(kk2?.data?.items || []),
-    ].map((item: any) => ({ ...normalizeKKItem(item), type: 'hoathinh' }))
+    [...(kk1?.data?.items || []), ...(kk2?.data?.items || [])].map((item: any) => ({
+      ...normalizeKKItem(item),
+      type: 'hoathinh',
+    }))
   );
+  if (kkItems.length > 0) batches.push({ source: 'kkphim', items: kkItems });
+
+  if (Array.isArray(nc1?.items) && nc1.items.length > 0) {
+    batches.push({
+      source: 'nguonc',
+      items: filterSafeMovies(nc1.items.map((item: any) => ({ ...normalizeNguonCItem(item), type: 'hoathinh' }))),
+    });
+  }
+  if (Array.isArray(vs1?.items) && vs1.items.length > 0) {
+    batches.push({
+      source: 'vsmov',
+      items: filterSafeMovies(vs1.items.map((item: any) => ({ ...normalizeVsmovItem(item), type: 'hoathinh' }))),
+    });
+  }
+  if (Array.isArray(f4k1?.list) && f4k1.list.length > 0) {
+    const f4kAnime = filterSafeMovies(f4k1.list.map(normalizeFilm4kListItem))
+      .filter((m) =>
+        (m.category || []).some((c) => /hoat-hinh|animation|anime/i.test(`${c.slug} ${c.name}`))
+      )
+      .map((m) => ({ ...m, type: 'hoathinh' }));
+    if (f4kAnime.length > 0) {
+      batches.push({ source: 'film4k', items: f4kAnime });
+    }
+  }
+
+  const mergedAnime = mergeMultiSourceCatalogs(batches);
 
   const animeSlugs = new Set<string>();
   const animeTitleKeys = new Set<string>();
   const animeMovies: MovieItem[] = [];
   const addedSlugs = new Set<string>();
 
-  for (const m of kkItems) {
+  for (const m of mergedAnime) {
     const slug = (m.slug || '').toLowerCase().trim();
     const nk = normalizeMovieTitleKey(m.name);
     const ok = normalizeMovieTitleKey(m.origin_name);
@@ -748,8 +812,8 @@ function normalizeVsmovItem(item: any): MovieItem {
   const resolveVsImg = (p: unknown) => {
     const s = typeof p === 'string' ? p.trim() : '';
     if (!s) return 'https://placehold.co/300x450/141414/e50914?text=NUI+PHIM';
-    if (s.startsWith('http://') || s.startsWith('https://')) return s;
-    return `https://vsmov.com/storage/images/${s.replace(/^\/+/, '')}`;
+    if (s.startsWith('http://') || s.startsWith('https://')) return maybeProxyImageUrl(s);
+    return maybeProxyImageUrl(`https://vsmov.com/storage/images/${s.replace(/^\/+/, '')}`);
   };
   const tmdbType = String(item?.tmdb?.type || '').toLowerCase();
   const vsRating = Number(item?.tmdb?.vote_average || item?.imdb?.vote_average || 0);
@@ -786,9 +850,9 @@ function normalizePhimHayItem(item: any): MovieItem {
       typeof imgObj === 'string' ? imgObj : imgObj?.url || imgObj?.path || '';
     const raw = typeof rawCandidate === 'string' ? rawCandidate.trim() : '';
     if (!raw) return '';
-    if (raw.startsWith('http://') || raw.startsWith('https://')) return raw;
+    if (raw.startsWith('http://') || raw.startsWith('https://')) return maybeProxyImageUrl(raw);
     if (raw.startsWith('/')) return `https://image.tmdb.org/t/p/${size}${raw}`;
-    return `https://img.phimhay.lat/${raw.replace(/^\/+/, '')}`;
+    return maybeProxyImageUrl(`https://img.phimhay.lat/${raw.replace(/^\/+/, '')}`);
   };
 
   const poster =
@@ -910,6 +974,60 @@ function normalizeFilm4kListItem(item: any): MovieItem {
   };
 }
 
+/**
+ * Normalize PhimHD Stremio catalog meta item (only keeps items with real poster/background artwork)
+ */
+function normalizePhimHdCatalogItem(meta: any): MovieItem | null {
+  if (!meta || typeof meta !== 'object') return null;
+  const posterRaw = String(meta.poster || '').trim();
+  const bgRaw = String(meta.background || '').trim();
+  const hasRealPoster = /^https?:\/\//i.test(posterRaw);
+  const hasRealBg = /^https?:\/\//i.test(bgRaw);
+  if (!hasRealPoster && !hasRealBg) return null;
+
+  const website = String(meta.website || '');
+  const slugMatch = website.match(/\/phim\/([a-z0-9\-_]+)/i);
+  const nameRaw = String(meta.name || '').trim();
+  const slug =
+    (slugMatch?.[1] || '')
+      .toLowerCase()
+      .replace(/[^a-z0-9\-]/g, '-')
+      .replace(/-+/g, '-')
+      .replace(/^-|-$/g, '') ||
+    normalizeMovieTitleKey(nameRaw).replace(/\s+/g, '-');
+  if (!slug || !nameRaw) return null;
+
+  const yearMatch = String(meta.releaseInfo || nameRaw).match(/\b(19\d{2}|20\d{2})\b/);
+  const year = yearMatch ? parseInt(yearMatch[1], 10) : 2026;
+  const cleanName = nameRaw.replace(/\s*\(\s*(?:19|20)\d{2}\s*\)?\s*$/g, '').trim() || nameRaw;
+  const isSeries = meta.type === 'series';
+
+  return {
+    _id: String(meta.id || slug),
+    name: cleanName,
+    slug,
+    origin_name: cleanName,
+    poster_url: hasRealPoster ? posterRaw : bgRaw,
+    thumb_url: hasRealBg ? bgRaw : posterRaw,
+    content: String(meta.description || ''),
+    quality: 'FHD',
+    lang: 'Vietsub',
+    year,
+    time: '',
+    episode_current: isSeries ? 'Đang cập nhật' : 'Full',
+    episode_total: '',
+    type: isSeries ? 'series' : 'single',
+    category: Array.isArray(meta.genres)
+      ? meta.genres.map((g: string) => ({
+          id: g,
+          name: g,
+          slug: normalizeMovieTitleKey(g).replace(/\s+/g, '-'),
+        }))
+      : [],
+    country: [],
+  };
+}
+
 const QUALITY_RANK: Record<string, number> = {
   '4K': 5,
   UHD: 5,
@@ -941,6 +1059,14 @@ function langRichnessScore(lang?: string): number {
 
 function isPlaceholderImg(url?: string): boolean {
   return !url || url.includes('placehold.co') || url.trim().length < 10;
+}
+
+function imageReliabilityScore(url?: string): number {
+  if (!url || isPlaceholderImg(url)) return 0;
+  if (url.includes('image.tmdb.org')) return 4;
+  if (url.includes('phimimg.com')) return 3;
+  if (url.startsWith('/api/img')) return 2;
+  return 1;
 }
 
 /**
@@ -998,10 +1124,10 @@ export function mergeMultiSourceCatalogs(
         if (langRichnessScore(item.lang) > langRichnessScore(existing.movie.lang)) {
           existing.movie.lang = item.lang;
         }
-        if (isPlaceholderImg(existing.movie.poster_url) && !isPlaceholderImg(item.poster_url)) {
+        if (imageReliabilityScore(item.poster_url) > imageReliabilityScore(existing.movie.poster_url)) {
           existing.movie.poster_url = item.poster_url;
         }
-        if (isPlaceholderImg(existing.movie.thumb_url) && !isPlaceholderImg(item.thumb_url)) {
+        if (imageReliabilityScore(item.thumb_url) > imageReliabilityScore(existing.movie.thumb_url)) {
           existing.movie.thumb_url = item.thumb_url;
         }
         if (!existing.movie.episode_current && item.episode_current) {
@@ -1207,16 +1333,17 @@ export async function fetchRaw<T>(
 
 async function doFetchRaw<T>(
   url: string,
-  revalidateTime: number,
+  _revalidateTime: number,
   timeoutMs: number = 2800,
   extraHeaders?: Record<string, string>
 ): Promise<T | null> {
+  const controller = new AbortController();
+  const timeoutId = setTimeout(() => controller.abort(), timeoutMs);
   try {
-    const controller = new AbortController();
-    const timeoutId = setTimeout(() => controller.abort(), timeoutMs);
-
+    // Use our in-memory SWR `_cache` instead of Next.js Data Cache revalidation,
+    // which otherwise spawns detached background fetches without our AbortController.
     const res = await fetch(url, {
-      next: { revalidate: revalidateTime },
+      cache: 'no-store',
       headers: {
         Accept: 'application/json',
         'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36',
@@ -1224,7 +1351,6 @@ async function doFetchRaw<T>(
       },
       signal: controller.signal,
     });
-    clearTimeout(timeoutId);
 
     if (!res.ok) return null;
     const data = await res.json();
@@ -1233,49 +1359,62 @@ async function doFetchRaw<T>(
     return data as T;
   } catch {
     return null;
+  } finally {
+    clearTimeout(timeoutId);
   }
 }
 
 /**
- * 1. Get Latest Movies — Multi-Source Union Sync (KKPhim + NguonC + VSMOV + PhimHay VIP + Film4K)
+ * 1. Get Latest Movies — Multi-Source Union Sync (KKPhim + NguonC + VSMOV + PhimHay VIP + Film4K + PhimHD)
  * Deduplicates across sources into 1 catalog card while surfacing exclusive movies & source count
  */
 export async function getLatestMovies(page: number = 1): Promise<MovieListResponse | null> {
-  const [kkData, nguoncData, vsmovData, phimhayData, film4kData] = await Promise.all([
-    fetchRaw<any>(`https://phimapi.com/danh-sach/phim-moi-cap-nhat?page=${page}`, 180, 2200),
-    fetchRaw<any>(`https://phim.nguonc.com/api/films/phim-moi-cap-nhat?page=${page}`, 180, 1800),
-    fetchRaw<any>(`https://vsmov.com/api/danh-sach/phim-moi-cap-nhat?page=${page}`, 180, 1800),
+  const [kkData, nguoncData, vsmovData, phimhayData, film4kData, phimhdData] = await Promise.all([
+    fetchRaw<any>(`https://phimapi.com/danh-sach/phim-moi-cap-nhat?page=${page}`, 180, 3200),
+    fetchRaw<any>(`https://phim.nguonc.com/api/films/phim-moi-cap-nhat?page=${page}`, 180, 3200),
+    fetchRaw<any>(`https://vsmov.com/api/danh-sach/phim-moi-cap-nhat?page=${page}`, 180, 3400),
     fetchRaw<any>(
-      `https://api.phimhay.lat/api/movie/filterV2?page=${page}&limit=20`,
+      `https://api.phimhay.lat/api/movie/filterV2?page=${page}&limit=24`,
       180,
-      1800,
+      3400,
       { Referer: 'https://phimhay.lat/', Origin: 'https://phimhay.lat' }
     ),
     page <= 3
       ? fetchRaw<any>(
           `https://fiml4k.fun/api/home?page=${page}`,
           180,
-          1800,
+          3600,
           { Referer: 'https://fiml4k.fun/', Origin: 'https://fiml4k.fun' }
         )
+      : Promise.resolve(null),
+    page === 1
+      ? fetchRaw<any>(`https://phimhd.onrender.com/catalog/movie/ivy_home_0.json`, 180, 3400)
       : Promise.resolve(null),
   ]);
 
   const batches: { source: SourceType; items: MovieItem[] }[] = [];
-  if (Array.isArray(kkData?.items) && kkData.items.length > 0) {
-    batches.push({ source: 'kkphim', items: filterSafeMovies(kkData.items.map(normalizeKKItem)) });
-  }
-  if (Array.isArray(nguoncData?.items) && nguoncData.items.length > 0) {
-    batches.push({ source: 'nguonc', items: filterSafeMovies(nguoncData.items.map(normalizeNguonCItem)) });
+  if (Array.isArray(phimhayData?.result?.items) && phimhayData.result.items.length > 0) {
+    batches.push({ source: 'phimhayvip', items: filterSafeMovies(phimhayData.result.items.map(normalizePhimHayItem)) });
   }
   if (Array.isArray(vsmovData?.items) && vsmovData.items.length > 0) {
     batches.push({ source: 'vsmov', items: filterSafeMovies(vsmovData.items.map(normalizeVsmovItem)) });
   }
-  if (Array.isArray(phimhayData?.result?.items) && phimhayData.result.items.length > 0) {
-    batches.push({ source: 'phimhayvip', items: filterSafeMovies(phimhayData.result.items.map(normalizePhimHayItem)) });
+  if (Array.isArray(nguoncData?.items) && nguoncData.items.length > 0) {
+    batches.push({ source: 'nguonc', items: filterSafeMovies(nguoncData.items.map(normalizeNguonCItem)) });
   }
   if (Array.isArray(film4kData?.list) && film4kData.list.length > 0) {
     batches.push({ source: 'film4k', items: filterSafeMovies(film4kData.list.map(normalizeFilm4kListItem)) });
+  }
+  if (Array.isArray(kkData?.items) && kkData.items.length > 0) {
+    batches.push({ source: 'kkphim', items: filterSafeMovies(kkData.items.map(normalizeKKItem)) });
+  }
+  if (Array.isArray(phimhdData?.metas) && phimhdData.metas.length > 0) {
+    const hdItems = filterSafeMovies(
+      phimhdData.metas.map(normalizePhimHdCatalogItem).filter((m: MovieItem | null): m is MovieItem => Boolean(m))
+    );
+    if (hdItems.length > 0) {
+      batches.push({ source: 'phimhd', items: hdItems });
+    }
   }
 
   const merged = mergeMultiSourceCatalogs(batches);
@@ -1302,6 +1441,124 @@ export async function getLatestMovies(page: number = 1): Promise<MovieListRespon
         },
       },
     },
+  };
+}
+
+/**
+ * Curated Multi-Source Exclusive Feeds for Homepage:
+ * Pulls directly from PhimHay VIP, Film4K (4K/1080p), VSMOV, NguonC, and PhimHD
+ * so the homepage showcases abundant movies from EVERY source rather than KKPhim alone.
+ */
+export async function getMultiSourceExclusiveFeeds(): Promise<{
+  vip4kPool: MovieItem[];
+  vsmovNguoncPool: MovieItem[];
+  chinaAsiaPool: MovieItem[];
+}> {
+  const [
+    phimhayP1,
+    phimhayP2,
+    film4kP1,
+    film4kP2,
+    film4kP3,
+    vsmovLatest2,
+    vsmovBo2,
+    nguoncLatest2,
+    nguoncDangChieu,
+    phimhdHome0,
+    phimhdHome1,
+    phimhdHome3,
+    chinaRes,
+  ] = await Promise.all([
+    fetchRaw<any>('https://api.phimhay.lat/api/movie/filterV2?page=1&limit=24', 180, 3600, {
+      Referer: 'https://phimhay.lat/',
+      Origin: 'https://phimhay.lat',
+    }),
+    fetchRaw<any>('https://api.phimhay.lat/api/movie/filterV2?page=2&limit=24', 180, 3600, {
+      Referer: 'https://phimhay.lat/',
+      Origin: 'https://phimhay.lat',
+    }),
+    fetchRaw<any>('https://fiml4k.fun/api/home?page=1', 180, 3800, {
+      Referer: 'https://fiml4k.fun/',
+      Origin: 'https://fiml4k.fun',
+    }),
+    fetchRaw<any>('https://fiml4k.fun/api/home?page=2', 180, 3800, {
+      Referer: 'https://fiml4k.fun/',
+      Origin: 'https://fiml4k.fun',
+    }),
+    fetchRaw<any>('https://fiml4k.fun/api/home?page=3', 180, 3800, {
+      Referer: 'https://fiml4k.fun/',
+      Origin: 'https://fiml4k.fun',
+    }),
+    fetchRaw<any>('https://vsmov.com/api/danh-sach/phim-moi-cap-nhat?page=2', 180, 3600),
+    fetchRaw<any>('https://vsmov.com/api/danh-sach/phim-bo?page=2', 180, 3600),
+    fetchRaw<any>('https://phim.nguonc.com/api/films/phim-moi-cap-nhat?page=2', 180, 3200),
+    fetchRaw<any>('https://phim.nguonc.com/api/films/danh-sach/phim-dang-chieu?page=1', 180, 3200),
+    fetchRaw<any>('https://phimhd.onrender.com/catalog/movie/ivy_home_0.json', 180, 3600),
+    fetchRaw<any>('https://phimhd.onrender.com/catalog/movie/ivy_home_1.json', 180, 3600),
+    fetchRaw<any>('https://phimhd.onrender.com/catalog/movie/ivy_home_3.json', 180, 3600),
+    getMoviesByCountry('trung-quoc', 1),
+  ]);
+
+  const vip4kBatches: { source: SourceType; items: MovieItem[] }[] = [];
+  const f4kAll = [
+    ...(Array.isArray(film4kP1?.list) ? film4kP1.list : []),
+    ...(Array.isArray(film4kP2?.list) ? film4kP2.list : []),
+    ...(Array.isArray(film4kP3?.list) ? film4kP3.list : []),
+  ];
+  if (f4kAll.length > 0) {
+    vip4kBatches.push({
+      source: 'film4k',
+      items: filterSafeMovies(f4kAll.map(normalizeFilm4kListItem)),
+    });
+  }
+  const phAll = [
+    ...(Array.isArray(phimhayP1?.result?.items) ? phimhayP1.result.items : []),
+    ...(Array.isArray(phimhayP2?.result?.items) ? phimhayP2.result.items : []),
+  ];
+  if (phAll.length > 0) {
+    vip4kBatches.push({
+      source: 'phimhayvip',
+      items: filterSafeMovies(phAll.map(normalizePhimHayItem)),
+    });
+  }
+
+  const vsmovNguoncBatches: { source: SourceType; items: MovieItem[] }[] = [];
+  const vsAll = [
+    ...(Array.isArray(vsmovLatest2?.items) ? vsmovLatest2.items : []),
+    ...(Array.isArray(vsmovBo2?.items) ? vsmovBo2.items : []),
+  ];
+  if (vsAll.length > 0) {
+    vsmovNguoncBatches.push({
+      source: 'vsmov',
+      items: filterSafeMovies(vsAll.map(normalizeVsmovItem)),
+    });
+  }
+  const ncAll = [
+    ...(Array.isArray(nguoncDangChieu?.items) ? nguoncDangChieu.items : []),
+    ...(Array.isArray(nguoncLatest2?.items) ? nguoncLatest2.items : []),
+  ];
+  if (ncAll.length > 0) {
+    vsmovNguoncBatches.push({
+      source: 'nguonc',
+      items: filterSafeMovies(ncAll.map(normalizeNguonCItem)),
+    });
+  }
+  const hdRaw = [
+    ...(Array.isArray(phimhdHome0?.metas) ? phimhdHome0.metas : []),
+    ...(Array.isArray(phimhdHome1?.metas) ? phimhdHome1.metas : []),
+    ...(Array.isArray(phimhdHome3?.metas) ? phimhdHome3.metas : []),
+  ];
+  const hdItems = filterSafeMovies(
+    hdRaw.map(normalizePhimHdCatalogItem).filter((m: MovieItem | null): m is MovieItem => Boolean(m))
+  );
+  if (hdItems.length > 0) {
+    vsmovNguoncBatches.push({ source: 'phimhd', items: hdItems });
+  }
+
+  return {
+    vip4kPool: mergeMultiSourceCatalogs(vip4kBatches),
+    vsmovNguoncPool: mergeMultiSourceCatalogs(vsmovNguoncBatches),
+    chinaAsiaPool: chinaRes?.data?.items || [],
   };
 }
 
@@ -1362,57 +1619,93 @@ export async function getMoviesByType(type: string, page: number = 1): Promise<M
     'phim-vietsub': 'Phim Phụ Đề (Vietsub)',
   };
 
-  const nguoncTypeMap: Record<string, string | null> = {
-    'phim-bo': 'phim-bo',
-    'phim-le': 'phim-le',
-    'hoat-hinh': 'hoat-hinh',
-    'tv-shows': 'tv-shows',
-    'phim-thuyet-minh': null,
-    'phim-long-tieng': null,
-    'phim-vietsub': null,
-  };
-  const vsmovTypeMap: Record<string, string | null> = {
-    'phim-bo': 'phim-bo',
-    'phim-le': 'phim-le',
-    'hoat-hinh': 'hoat-hinh',
-    'tv-shows': 'tv-shows',
-    'phim-thuyet-minh': null,
-    'phim-long-tieng': null,
-    'phim-vietsub': null,
-  };
-  const phimhayTypeParam = type === 'phim-le' ? '1' : type === 'phim-bo' ? '2' : '';
+  const isAudioFilter =
+    type === 'phim-thuyet-minh' || type === 'phim-long-tieng' || type === 'phim-vietsub';
 
-  const nguoncSlug = nguoncTypeMap[type] ?? null;
-  const vsmovSlug = vsmovTypeMap[type] ?? null;
+  const nguoncUrl =
+    type === 'phim-bo' || type === 'phim-le' || type === 'hoat-hinh' || type === 'tv-shows'
+      ? `https://phim.nguonc.com/api/films/danh-sach/${type}?page=${page}`
+      : isAudioFilter
+      ? `https://phim.nguonc.com/api/films/phim-moi-cap-nhat?page=${page}`
+      : null;
+
+  const vsmovUrl =
+    type === 'phim-bo' || type === 'phim-le' || type === 'hoat-hinh' || type === 'tv-shows'
+      ? `https://vsmov.com/api/danh-sach/${type}?page=${page}`
+      : isAudioFilter
+      ? `https://vsmov.com/api/danh-sach/phim-moi-cap-nhat?page=${page}`
+      : null;
+
+  const phimhayUrl =
+    type === 'phim-le'
+      ? `https://api.phimhay.lat/api/movie/filterV2?type=1&page=${page}&limit=24`
+      : type === 'phim-bo'
+      ? `https://api.phimhay.lat/api/movie/filterV2?type=2&page=${page}&limit=24`
+      : isAudioFilter
+      ? `https://api.phimhay.lat/api/movie/filterV2?page=${page}&limit=24`
+      : null;
 
   const [kkData, nguoncData, vsmovData, phimhayData, film4kData] = await Promise.all([
-    fetchRaw<any>(`https://phimapi.com/v1/api/danh-sach/${type}?page=${page}&limit=24`, 180, 2200),
-    nguoncSlug
-      ? fetchRaw<any>(`https://phim.nguonc.com/api/films/danh-sach/${nguoncSlug}?page=${page}`, 180, 1800)
+    fetchRaw<any>(`https://phimapi.com/v1/api/danh-sach/${type}?page=${page}&limit=24`, 180, 3200),
+    nguoncUrl ? fetchRaw<any>(nguoncUrl, 180, 3200) : Promise.resolve(null),
+    vsmovUrl ? fetchRaw<any>(vsmovUrl, 180, 3400) : Promise.resolve(null),
+    phimhayUrl
+      ? fetchRaw<any>(phimhayUrl, 180, 3400, {
+          Referer: 'https://phimhay.lat/',
+          Origin: 'https://phimhay.lat',
+        })
       : Promise.resolve(null),
-    vsmovSlug
-      ? fetchRaw<any>(`https://vsmov.com/api/danh-sach/${vsmovSlug}?page=${page}`, 180, 1800)
-      : Promise.resolve(null),
-    phimhayTypeParam
-      ? fetchRaw<any>(
-          `https://api.phimhay.lat/api/movie/filterV2?type=${phimhayTypeParam}&page=${page}&limit=20`,
-          180,
-          1800,
-          { Referer: 'https://phimhay.lat/', Origin: 'https://phimhay.lat' }
-        )
-      : Promise.resolve(null),
-    (type === 'phim-bo' || type === 'phim-le' || type === 'phim-thuyet-minh' || type === 'phim-vietsub') && page <= 3
+    page <= 3
       ? fetchRaw<any>(
           `https://fiml4k.fun/api/home?page=${page}`,
           180,
-          1800,
+          3600,
           { Referer: 'https://fiml4k.fun/', Origin: 'https://fiml4k.fun' }
         )
       : Promise.resolve(null),
   ]);
 
+  const filterByAudioIfNeeded = (list: MovieItem[]): MovieItem[] => {
+    if (type === 'phim-thuyet-minh' || type === 'phim-long-tieng') {
+      return list.filter((m) => getMovieAudioType(m) === 'thuyet-minh');
+    }
+    if (type === 'phim-vietsub') {
+      return list.filter((m) => getMovieAudioType(m) === 'vietsub');
+    }
+    return list;
+  };
+
   const batches: { source: SourceType; items: MovieItem[] }[] = [];
 
+  if (Array.isArray(nguoncData?.items) && nguoncData.items.length > 0) {
+    const items = filterByAudioIfNeeded(filterSafeMovies(nguoncData.items.map(normalizeNguonCItem)));
+    if (items.length > 0) batches.push({ source: 'nguonc', items });
+  }
+  if (Array.isArray(vsmovData?.items) && vsmovData.items.length > 0) {
+    const items = filterByAudioIfNeeded(filterSafeMovies(vsmovData.items.map(normalizeVsmovItem)));
+    if (items.length > 0) batches.push({ source: 'vsmov', items });
+  }
+  if (Array.isArray(phimhayData?.result?.items) && phimhayData.result.items.length > 0) {
+    const items = filterByAudioIfNeeded(filterSafeMovies(phimhayData.result.items.map(normalizePhimHayItem)));
+    if (items.length > 0) batches.push({ source: 'phimhayvip', items });
+  }
+  if (Array.isArray(film4kData?.list) && film4kData.list.length > 0) {
+    let f4kItems = filterSafeMovies(film4kData.list.map(normalizeFilm4kListItem));
+    if (type === 'phim-bo') f4kItems = f4kItems.filter((m) => m.type === 'series');
+    else if (type === 'phim-le') f4kItems = f4kItems.filter((m) => m.type === 'single');
+    else if (type === 'hoat-hinh') {
+      f4kItems = f4kItems.filter((m) =>
+        (m.category || []).some((c) => /hoat-hinh|animation|anime/i.test(`${c.slug} ${c.name}`))
+      );
+    } else if (isAudioFilter) {
+      f4kItems = filterByAudioIfNeeded(f4kItems);
+    } else if (type === 'tv-shows') {
+      f4kItems = [];
+    }
+    if (f4kItems.length > 0) {
+      batches.push({ source: 'film4k', items: f4kItems });
+    }
+  }
   if (Array.isArray(kkData?.data?.items) && kkData.data.items.length > 0) {
     let items = filterSafeMovies(kkData.data.items.map(normalizeKKItem));
     if (type === 'phim-vietsub') {
@@ -1420,25 +1713,6 @@ export async function getMoviesByType(type: string, page: number = 1): Promise<M
       if (subOnly.length > 0) items = subOnly;
     }
     batches.push({ source: 'kkphim', items });
-  }
-  if (Array.isArray(nguoncData?.items) && nguoncData.items.length > 0) {
-    batches.push({ source: 'nguonc', items: filterSafeMovies(nguoncData.items.map(normalizeNguonCItem)) });
-  }
-  if (Array.isArray(vsmovData?.items) && vsmovData.items.length > 0) {
-    batches.push({ source: 'vsmov', items: filterSafeMovies(vsmovData.items.map(normalizeVsmovItem)) });
-  }
-  if (Array.isArray(phimhayData?.result?.items) && phimhayData.result.items.length > 0) {
-    batches.push({ source: 'phimhayvip', items: filterSafeMovies(phimhayData.result.items.map(normalizePhimHayItem)) });
-  }
-  if (Array.isArray(film4kData?.list) && film4kData.list.length > 0) {
-    let f4kItems = filterSafeMovies(film4kData.list.map(normalizeFilm4kListItem));
-    if (type === 'phim-bo') f4kItems = f4kItems.filter((m) => m.type === 'series');
-    else if (type === 'phim-le') f4kItems = f4kItems.filter((m) => m.type === 'single');
-    else if (type === 'phim-thuyet-minh') f4kItems = f4kItems.filter((m) => getMovieAudioType(m) === 'thuyet-minh');
-    else if (type === 'phim-vietsub') f4kItems = f4kItems.filter((m) => getMovieAudioType(m) === 'vietsub');
-    if (f4kItems.length > 0) {
-      batches.push({ source: 'film4k', items: f4kItems });
-    }
   }
 
   const merged = mergeMultiSourceCatalogs(batches);
@@ -1474,28 +1748,52 @@ export async function getMoviesByType(type: string, page: number = 1): Promise<M
 }
 
 /**
- * 3. Get Movies By Genre — Multi-Source Union Sync (KKPhim + NguonC + VSMOV)
+ * 3. Get Movies By Genre — Multi-Source Union Sync (NguonC + VSMOV + PhimHay VIP + Film4K + KKPhim)
  */
 export async function getMoviesByGenre(genreSlug: string, page: number = 1): Promise<MovieListResponse | null> {
   if (ADULT_GENRE_SLUGS.has(genreSlug.toLowerCase())) {
     return null;
   }
 
-  const [kkData, nguoncData, vsmovData] = await Promise.all([
-    fetchRaw<any>(`https://phimapi.com/v1/api/the-loai/${genreSlug}?page=${page}&limit=24`, 180, 2200),
-    fetchRaw<any>(`https://phim.nguonc.com/api/films/the-loai/${genreSlug}?page=${page}`, 180, 1800),
-    fetchRaw<any>(`https://vsmov.com/api/the-loai/${genreSlug}?page=${page}`, 180, 1800),
+  const [kkData, nguoncData, vsmovData, phimhayData, film4kData] = await Promise.all([
+    fetchRaw<any>(`https://phimapi.com/v1/api/the-loai/${genreSlug}?page=${page}&limit=24`, 180, 3200),
+    fetchRaw<any>(`https://phim.nguonc.com/api/films/the-loai/${genreSlug}?page=${page}`, 180, 3200),
+    fetchRaw<any>(`https://vsmov.com/api/the-loai/${genreSlug}?page=${page}`, 180, 3400),
+    fetchRaw<any>(
+      `https://api.phimhay.lat/api/movie/filterV2?genres=${encodeURIComponent(genreSlug)}&page=${page}&limit=20`,
+      180,
+      3400,
+      { Referer: 'https://phimhay.lat/', Origin: 'https://phimhay.lat' }
+    ),
+    page <= 2
+      ? fetchRaw<any>(`https://fiml4k.fun/api/home?page=${page}`, 180, 3600, {
+          Referer: 'https://fiml4k.fun/',
+          Origin: 'https://fiml4k.fun',
+        })
+      : Promise.resolve(null),
   ]);
 
   const batches: { source: SourceType; items: MovieItem[] }[] = [];
-  if (Array.isArray(kkData?.data?.items) && kkData.data.items.length > 0) {
-    batches.push({ source: 'kkphim', items: filterSafeMovies(kkData.data.items.map(normalizeKKItem)) });
-  }
   if (Array.isArray(nguoncData?.items) && nguoncData.items.length > 0) {
     batches.push({ source: 'nguonc', items: filterSafeMovies(nguoncData.items.map(normalizeNguonCItem)) });
   }
   if (Array.isArray(vsmovData?.items) && vsmovData.items.length > 0) {
     batches.push({ source: 'vsmov', items: filterSafeMovies(vsmovData.items.map(normalizeVsmovItem)) });
+  }
+  if (Array.isArray(phimhayData?.result?.items) && phimhayData.result.items.length > 0) {
+    batches.push({ source: 'phimhayvip', items: filterSafeMovies(phimhayData.result.items.map(normalizePhimHayItem)) });
+  }
+  if (Array.isArray(film4kData?.list) && film4kData.list.length > 0) {
+    const normGenre = genreSlug.replace(/-/g, ' ').toLowerCase();
+    const f4kGenreItems = filterSafeMovies(film4kData.list.map(normalizeFilm4kListItem)).filter((m) =>
+      (m.category || []).some((c) => c.slug.includes(normGenre) || normGenre.includes(c.slug))
+    );
+    if (f4kGenreItems.length > 0) {
+      batches.push({ source: 'film4k', items: f4kGenreItems });
+    }
+  }
+  if (Array.isArray(kkData?.data?.items) && kkData.data.items.length > 0) {
+    batches.push({ source: 'kkphim', items: filterSafeMovies(kkData.data.items.map(normalizeKKItem)) });
   }
 
   const merged = mergeMultiSourceCatalogs(batches);
@@ -1531,24 +1829,47 @@ export async function getMoviesByGenre(genreSlug: string, page: number = 1): Pro
 }
 
 /**
- * 4. Get Movies By Country — Multi-Source Union Sync (KKPhim + NguonC + VSMOV)
+ * 4. Get Movies By Country — Multi-Source Union Sync (NguonC + VSMOV + PhimHay VIP + Film4K + KKPhim)
  */
 export async function getMoviesByCountry(countrySlug: string, page: number = 1): Promise<MovieListResponse | null> {
-  const [kkData, nguoncData, vsmovData] = await Promise.all([
-    fetchRaw<any>(`https://phimapi.com/v1/api/quoc-gia/${countrySlug}?page=${page}&limit=24`, 180, 2200),
-    fetchRaw<any>(`https://phim.nguonc.com/api/films/quoc-gia/${countrySlug}?page=${page}`, 180, 1800),
-    fetchRaw<any>(`https://vsmov.com/api/quoc-gia/${countrySlug}?page=${page}`, 180, 1800),
+  const [kkData, nguoncData, vsmovData, phimhayData, film4kData] = await Promise.all([
+    fetchRaw<any>(`https://phimapi.com/v1/api/quoc-gia/${countrySlug}?page=${page}&limit=24`, 180, 3200),
+    fetchRaw<any>(`https://phim.nguonc.com/api/films/quoc-gia/${countrySlug}?page=${page}`, 180, 3200),
+    fetchRaw<any>(`https://vsmov.com/api/quoc-gia/${countrySlug}?page=${page}`, 180, 3400),
+    fetchRaw<any>(
+      `https://api.phimhay.lat/api/movie/filterV2?countries=${encodeURIComponent(countrySlug)}&page=${page}&limit=20`,
+      180,
+      3400,
+      { Referer: 'https://phimhay.lat/', Origin: 'https://phimhay.lat' }
+    ),
+    page <= 2
+      ? fetchRaw<any>(`https://fiml4k.fun/api/home?page=${page}`, 180, 3600, {
+          Referer: 'https://fiml4k.fun/',
+          Origin: 'https://fiml4k.fun',
+        })
+      : Promise.resolve(null),
   ]);
 
   const batches: { source: SourceType; items: MovieItem[] }[] = [];
-  if (Array.isArray(kkData?.data?.items) && kkData.data.items.length > 0) {
-    batches.push({ source: 'kkphim', items: filterSafeMovies(kkData.data.items.map(normalizeKKItem)) });
-  }
   if (Array.isArray(nguoncData?.items) && nguoncData.items.length > 0) {
     batches.push({ source: 'nguonc', items: filterSafeMovies(nguoncData.items.map(normalizeNguonCItem)) });
   }
   if (Array.isArray(vsmovData?.items) && vsmovData.items.length > 0) {
     batches.push({ source: 'vsmov', items: filterSafeMovies(vsmovData.items.map(normalizeVsmovItem)) });
+  }
+  if (Array.isArray(phimhayData?.result?.items) && phimhayData.result.items.length > 0) {
+    batches.push({ source: 'phimhayvip', items: filterSafeMovies(phimhayData.result.items.map(normalizePhimHayItem)) });
+  }
+  if (Array.isArray(film4kData?.list) && film4kData.list.length > 0) {
+    const f4kCountryItems = filterSafeMovies(film4kData.list.map(normalizeFilm4kListItem)).filter((m) =>
+      (m.country || []).some((c) => c.slug === countrySlug)
+    );
+    if (f4kCountryItems.length > 0) {
+      batches.push({ source: 'film4k', items: f4kCountryItems });
+    }
+  }
+  if (Array.isArray(kkData?.data?.items) && kkData.data.items.length > 0) {
+    batches.push({ source: 'kkphim', items: filterSafeMovies(kkData.data.items.map(normalizeKKItem)) });
   }
 
   const merged = mergeMultiSourceCatalogs(batches);
@@ -1742,7 +2063,7 @@ export async function getMovieDetail(slug: string, source?: SourceType): Promise
     };
 
     const buildSyntheticDetailFromSource = async (
-      src: 'phimhayvip' | 'film4k',
+      src: 'phimhayvip' | 'film4k' | 'phimhd' | 'hieugaphim',
       rec?: SlugSourceRecord
     ): Promise<MovieDetailResponse | null> => {
       try {
@@ -1788,7 +2109,7 @@ export async function getMovieDetail(slug: string, source?: SourceType): Promise
         fastTasks.push(
           vsSlug === slug
             ? fetchVsmov()
-            : fetchRaw<MovieDetailResponse>(`https://vsmov.com/api/phim/${encodeURIComponent(vsSlug)}`, 300, 2200)
+            : fetchRaw<MovieDetailResponse>(`https://vsmov.com/api/phim/${encodeURIComponent(vsSlug)}`, 300, 2400)
                 .then((d) => (d?.movie ? { ...d, source: 'vsmov' as const } : null))
                 .catch(() => null)
         );
@@ -1798,7 +2119,7 @@ export async function getMovieDetail(slug: string, source?: SourceType): Promise
         fastTasks.push(
           ncSlug === slug
             ? fetchNguonC()
-            : fetchRaw<any>(`https://phim.nguonc.com/api/film/${encodeURIComponent(ncSlug)}`, 300, 2200)
+            : fetchRaw<any>(`https://phim.nguonc.com/api/film/${encodeURIComponent(ncSlug)}`, 300, 2400)
                 .then((d) => {
                   const n = normalizeNguonCMovieDetail(d);
                   if (n?.movie) n.source = 'nguonc';
@@ -1812,6 +2133,9 @@ export async function getMovieDetail(slug: string, source?: SourceType): Promise
       }
       if (knownRec.sources.includes('phimhayvip')) {
         fastTasks.push(buildSyntheticDetailFromSource('phimhayvip', knownRec));
+      }
+      if (knownRec.sources.includes('phimhd')) {
+        fastTasks.push(buildSyntheticDetailFromSource('phimhd', knownRec));
       }
 
       if (fastTasks.length > 0) {
@@ -1981,6 +2305,7 @@ async function fetchJsonWithHeaders(
 ): Promise<any | null> {
   try {
     const res = await fetch(url, {
+      cache: 'no-store',
       headers: {
         Accept: 'application/json, text/plain, */*',
         'User-Agent':
@@ -2061,6 +2386,7 @@ async function probeHlsAlive(url: string, timeoutMs: number = 2400): Promise<boo
     const isPlaylist = /\.m3u8(\?|$)/i.test(url) || /\/playlist\/|\/master\/|\/index\//i.test(url);
     const res = await fetch(url, {
       method: isPlaylist ? 'GET' : 'HEAD',
+      cache: 'no-store',
       headers: {
         Accept: 'application/vnd.apple.mpegurl, application/x-mpegURL, text/plain, */*',
         'User-Agent':
@@ -2102,6 +2428,7 @@ async function probeEmbedAlive(url: string, timeoutMs: number = 3200): Promise<b
   try {
     const res = await fetch(url, {
       method: 'GET',
+      cache: 'no-store',
       headers: {
         Accept: 'text/html,application/xhtml+xml,*/*;q=0.8',
         'User-Agent':

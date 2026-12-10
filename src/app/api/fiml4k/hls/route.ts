@@ -54,11 +54,11 @@ export async function GET(request: NextRequest) {
     return NextResponse.json({ ok: false, error: 'Missing slug or path parameter' }, { status: 400 });
   }
 
-  try {
-    const upstreamUrl = `${FIML4K_ORIGIN}${targetPath}`;
-    const controller = new AbortController();
-    const timer = setTimeout(() => controller.abort(), 12000);
+  const upstreamUrl = `${FIML4K_ORIGIN}${targetPath}`;
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), 12000);
 
+  try {
     const upstream = await fetch(upstreamUrl, {
       signal: controller.signal,
       cache: 'no-store',
@@ -69,7 +69,6 @@ export async function GET(request: NextRequest) {
         Origin: FIML4K_ORIGIN,
       },
     });
-    clearTimeout(timer);
 
     if (!upstream.ok) {
       return NextResponse.json(
@@ -111,8 +110,9 @@ export async function GET(request: NextRequest) {
         'Cache-Control': 'no-cache, no-store, must-revalidate',
       },
     });
-  } catch (err) {
-    console.error('Film4K HLS proxy error:', err);
+  } catch {
     return NextResponse.json({ ok: false, error: 'Failed to proxy Film4K stream' }, { status: 502 });
+  } finally {
+    clearTimeout(timer);
   }
 }

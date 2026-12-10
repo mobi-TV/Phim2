@@ -4,6 +4,7 @@ import {
   getMoviesByGenre,
   getMoviesByCountry,
   getKnownAnimeCatalog,
+  getMultiSourceExclusiveFeeds,
   getMovieAudioType,
   isAnimeMovie,
   normalizeMovieTitleKey,
@@ -21,11 +22,14 @@ interface HomeSections {
   heroMovies: MovieItem[];
   topRankMovies: MovieItem[];
   latestUnique: MovieItem[];
+  vip4kUnique: MovieItem[];
+  vsmovNguoncUnique: MovieItem[];
   dubbedUnique: MovieItem[];
   subOnlyUnique: MovieItem[];
   actionUnique: MovieItem[];
   seriesUnique: MovieItem[];
   koreaUnique: MovieItem[];
+  chinaAsiaUnique: MovieItem[];
   singleUnique: MovieItem[];
   usUkUnique: MovieItem[];
   romanceUnique: MovieItem[];
@@ -46,10 +50,10 @@ const HOME_FRESH_TTL = 5 * 60 * 1000;
 const HOME_STALE_TTL = 30 * 60 * 1000;
 
 async function buildHomeSections(): Promise<HomeSections> {
-  // All calls reuse the exact KKPhim-first endpoints used by catalog pages,
-  // so loading Home pre-warms RAM cache for every major catalog in parallel!
+  // Fetch multi-source union catalogs (KKPhim + NguonC + VSMOV + PhimHay VIP + Film4K + PhimHD) in parallel
   const [
     animeCatalog,
+    exclusiveFeeds,
     latestP1Res,
     latestP2Res,
     thuyetMinhRes,
@@ -68,6 +72,7 @@ async function buildHomeSections(): Promise<HomeSections> {
     horrorRes,
   ] = await Promise.all([
     getKnownAnimeCatalog(),
+    getMultiSourceExclusiveFeeds(),
     getLatestMovies(1),
     getLatestMovies(2),
     getMoviesByType('phim-thuyet-minh', 1),
@@ -87,6 +92,7 @@ async function buildHomeSections(): Promise<HomeSections> {
   ]);
 
   const { animeSlugs, animeTitleKeys, animeMovies: rawAnimePool } = animeCatalog;
+  const { vip4kPool, vsmovNguoncPool, chinaAsiaPool } = exclusiveFeeds;
 
   const latestPool = [
     ...(latestP1Res?.data?.items || []),
@@ -95,10 +101,14 @@ async function buildHomeSections(): Promise<HomeSections> {
   const dubbedPool = [
     ...(thuyetMinhRes?.data?.items || []),
     ...(longTiengRes?.data?.items || []),
+    ...vip4kPool,
+    ...vsmovNguoncPool,
   ].filter((m) => getMovieAudioType(m) === 'thuyet-minh');
-  const subOnlyPool = (vietsubRes?.data?.items || []).filter(
-    (m) => getMovieAudioType(m) === 'vietsub'
-  );
+  const subOnlyPool = [
+    ...(vietsubRes?.data?.items || []),
+    ...vip4kPool,
+    ...vsmovNguoncPool,
+  ].filter((m) => getMovieAudioType(m) === 'vietsub');
   const seriesPool = seriesRes?.data?.items || [];
   const singlePool = singleRes?.data?.items || [];
   const actionPool = actionRes?.data?.items || [];
@@ -113,11 +123,14 @@ async function buildHomeSections(): Promise<HomeSections> {
   const horrorPool = horrorRes?.data?.items || [];
   const tvShowsPool = tvShowsRes?.data?.items || [];
 
-  // Curate top-ranked blockbusters & chart-topping recent releases for Hero Billboard
+  // Curate top-ranked blockbusters & chart-topping recent releases across ALL sources for Hero Billboard
   const blockbusterSources: MovieItem[][] = [
+    vip4kPool,
+    vsmovNguoncPool,
     actionPool,
     usUkPool,
     koreaPool,
+    chinaAsiaPool,
     singlePool,
     latestPool,
     seriesPool,
@@ -282,6 +295,12 @@ async function buildHomeSections(): Promise<HomeSections> {
         const slug = (movie.slug || '').toLowerCase().trim();
         if (!slug || usedSlugs.has(slug)) continue;
 
+        const posterUrl = (movie.poster_url || '').trim();
+        const thumbUrl = (movie.thumb_url || '').trim();
+        const hasRealPoster = Boolean(posterUrl && !posterUrl.includes('placehold.co'));
+        const hasRealThumb = Boolean(thumbUrl && !thumbUrl.includes('placehold.co'));
+        if (!hasRealPoster && !hasRealThumb) continue;
+
         const nameKey = normalizeMovieTitleKey(movie.name);
         const originKey = normalizeMovieTitleKey(movie.origin_name);
         if ((nameKey && usedTitles.has(nameKey)) || (originKey && usedTitles.has(originKey))) {
@@ -384,21 +403,24 @@ async function buildHomeSections(): Promise<HomeSections> {
 
   return {
     heroMovies: rawHeroMovies,
-    topRankMovies: takeUnique([blockbusterPool, latestPool, koreaPool, actionPool, seriesPool], 10, 'live-action'),
-    latestUnique: takeUnique([latestPool, seriesPool, singlePool], 16, 'live-action'),
-    dubbedUnique: takeUnique([dubbedPool], 16, 'live-action'),
-    subOnlyUnique: takeUnique([subOnlyPool], 16, 'live-action'),
-    actionUnique: takeUnique([actionPool, singlePool], 16, 'live-action'),
-    seriesUnique: takeUnique([seriesPool], 16, 'live-action'),
-    koreaUnique: takeUnique([koreaPool], 16, 'live-action'),
-    singleUnique: takeUnique([singlePool], 16, 'live-action'),
-    usUkUnique: takeUnique([usUkPool], 16, 'live-action'),
-    romanceUnique: takeUnique([romancePool], 16, 'live-action'),
-    historicalUnique: takeUnique([historicalPool], 16, 'live-action'),
-    japanUnique: takeUnique([japanLiveActionPool], 16, 'live-action'),
-    horrorUnique: takeUnique([horrorPool], 16, 'live-action'),
-    tvShowsUnique: takeUnique([tvShowsPool], 16, 'live-action'),
-    animeUnique: takeUnique([rawAnimePool], 18, 'anime'),
+    topRankMovies: takeUnique([blockbusterPool, latestPool, vip4kPool, vsmovNguoncPool, koreaPool, actionPool, seriesPool], 10, 'live-action'),
+    latestUnique: takeUnique([latestPool, vip4kPool, vsmovNguoncPool, seriesPool, singlePool], 20, 'live-action'),
+    vip4kUnique: takeUnique([vip4kPool], 20, 'live-action'),
+    vsmovNguoncUnique: takeUnique([vsmovNguoncPool], 20, 'live-action'),
+    dubbedUnique: takeUnique([dubbedPool], 20, 'live-action'),
+    subOnlyUnique: takeUnique([subOnlyPool], 20, 'live-action'),
+    actionUnique: takeUnique([actionPool, singlePool], 20, 'live-action'),
+    seriesUnique: takeUnique([seriesPool, vsmovNguoncPool], 20, 'live-action'),
+    koreaUnique: takeUnique([koreaPool], 20, 'live-action'),
+    chinaAsiaUnique: takeUnique([chinaAsiaPool], 20, 'live-action'),
+    singleUnique: takeUnique([singlePool, vip4kPool], 20, 'live-action'),
+    usUkUnique: takeUnique([usUkPool], 20, 'live-action'),
+    romanceUnique: takeUnique([romancePool], 20, 'live-action'),
+    historicalUnique: takeUnique([historicalPool], 20, 'live-action'),
+    japanUnique: takeUnique([japanLiveActionPool], 20, 'live-action'),
+    horrorUnique: takeUnique([horrorPool], 20, 'live-action'),
+    tvShowsUnique: takeUnique([tvShowsPool], 20, 'live-action'),
+    animeUnique: takeUnique([rawAnimePool], 20, 'anime'),
   };
 }
 
@@ -462,11 +484,14 @@ export default async function HomePage() {
     heroMovies,
     topRankMovies,
     latestUnique,
+    vip4kUnique,
+    vsmovNguoncUnique,
     dubbedUnique,
     subOnlyUnique,
     actionUnique,
     seriesUnique,
     koreaUnique,
+    chinaAsiaUnique,
     singleUnique,
     usUkUnique,
     romanceUnique,
@@ -492,12 +517,30 @@ export default async function HomePage() {
           />
         )}
 
-        {/* Mới cập nhật */}
+        {/* Mới cập nhật (Tổng hợp đa nguồn) */}
         {latestUnique.length > 0 && (
           <NetflixRow
             title="Mới cập nhật"
             viewAllLink="/danh-sach/phim-moi-cap-nhat"
             movies={latestUnique}
+          />
+        )}
+
+        {/* Tuyển Chọn 4K & PhimHay VIP · Film4K */}
+        {vip4kUnique.length > 0 && (
+          <NetflixRow
+            title="Kho Phim 4K & PhimHay VIP Tuyển Chọn ✨"
+            viewAllLink="/danh-sach/phim-moi-cap-nhat"
+            movies={vip4kUnique}
+          />
+        )}
+
+        {/* Phim Hot Đa Nguồn · VSMOV · NguonC · PhimHD */}
+        {vsmovNguoncUnique.length > 0 && (
+          <NetflixRow
+            title="Phim Hot Đa Nguồn · VSMOV & NguonC 🎬"
+            viewAllLink="/danh-sach/phim-moi-cap-nhat"
+            movies={vsmovNguoncUnique}
           />
         )}
 
@@ -543,6 +586,15 @@ export default async function HomePage() {
             title="Phim Hàn Quốc Đặc Sắc 🇰🇷"
             viewAllLink="/quoc-gia/han-quoc"
             movies={koreaUnique}
+          />
+        )}
+
+        {/* Phim Trung Quốc & Hoa Ngữ Đỉnh Cao */}
+        {chinaAsiaUnique.length > 0 && (
+          <NetflixRow
+            title="Phim Trung Quốc & Hoa Ngữ Đỉnh Cao 🐉"
+            viewAllLink="/quoc-gia/trung-quoc"
+            movies={chinaAsiaUnique}
           />
         )}
 

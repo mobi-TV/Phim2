@@ -118,9 +118,12 @@ export default function NetflixMovieCard({ movie }: NetflixMovieCardProps) {
         referrerPolicy="no-referrer"
         onError={(e) => {
           const target = e.currentTarget;
-          if (movie.thumb_url && target.src !== movie.thumb_url) {
-            target.src = movie.thumb_url;
-          } else {
+          const fallbackThumb = movie.thumb_url ? getImageUrl(movie.thumb_url) : '';
+          if (fallbackThumb && !target.dataset.triedThumb && target.getAttribute('src') !== fallbackThumb) {
+            target.dataset.triedThumb = '1';
+            target.src = fallbackThumb;
+          } else if (!target.dataset.triedPlaceholder) {
+            target.dataset.triedPlaceholder = '1';
             target.src = 'https://placehold.co/300x450/141414/8b5cf6?text=NUI+PHIM';
           }
         }}
