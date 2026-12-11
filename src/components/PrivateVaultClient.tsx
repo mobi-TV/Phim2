@@ -52,6 +52,7 @@ export default function PrivateVaultClient() {
   const [totalPages, setTotalPages] = useState<number>(1);
   const [listLoading, setListLoading] = useState<boolean>(false);
   const [listError, setListError] = useState<string>('');
+  const [cardOrientation, setCardOrientation] = useState<'landscape' | 'portrait'>('landscape');
 
   // Isolated inline player modal state (never touches global watch history)
   const [activeDetail, setActiveDetail] = useState<PrivateVaultDetail | null>(null);
@@ -825,6 +826,97 @@ export default function PrivateVaultClient() {
                     <option value="ongoing">Đang chiếu</option>
                     <option value="completed">Hoàn tất</option>
                   </select>
+
+                  <div
+                    role="group"
+                    aria-label="Kiểu hiển thị thẻ"
+                    style={{
+                      display: 'inline-flex',
+                      alignItems: 'center',
+                      background: 'rgba(10,10,16,0.9)',
+                      border: '1px solid rgba(255,255,255,0.14)',
+                      borderRadius: '7px',
+                      padding: '2px',
+                      gap: '2px',
+                    }}
+                  >
+                    <button
+                      type="button"
+                      onClick={() => setCardOrientation('landscape')}
+                      title="Hiển thị catalog nằm ngang (16:9)"
+                      style={{
+                        border: 'none',
+                        borderRadius: '5px',
+                        padding: '5px 9px',
+                        fontSize: '0.75rem',
+                        fontWeight: 700,
+                        cursor: 'pointer',
+                        whiteSpace: 'nowrap',
+                        display: 'inline-flex',
+                        alignItems: 'center',
+                        gap: '5px',
+                        background: cardOrientation === 'landscape' ? 'rgba(168, 85, 247, 0.35)' : 'transparent',
+                        color: cardOrientation === 'landscape' ? '#f5f3ff' : '#94a3b8',
+                      }}
+                    >
+                      <svg
+                        width="14"
+                        height="10"
+                        viewBox="0 0 14 10"
+                        fill="none"
+                        aria-hidden="true"
+                      >
+                        <rect
+                          x="0.75"
+                          y="0.75"
+                          width="12.5"
+                          height="8.5"
+                          rx="1.5"
+                          stroke="currentColor"
+                          strokeWidth="1.4"
+                        />
+                      </svg>
+                      Ngang
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setCardOrientation('portrait')}
+                      title="Hiển thị catalog dọc (2:3)"
+                      style={{
+                        border: 'none',
+                        borderRadius: '5px',
+                        padding: '5px 9px',
+                        fontSize: '0.75rem',
+                        fontWeight: 700,
+                        cursor: 'pointer',
+                        whiteSpace: 'nowrap',
+                        display: 'inline-flex',
+                        alignItems: 'center',
+                        gap: '5px',
+                        background: cardOrientation === 'portrait' ? 'rgba(168, 85, 247, 0.35)' : 'transparent',
+                        color: cardOrientation === 'portrait' ? '#f5f3ff' : '#94a3b8',
+                      }}
+                    >
+                      <svg
+                        width="10"
+                        height="13"
+                        viewBox="0 0 10 13"
+                        fill="none"
+                        aria-hidden="true"
+                      >
+                        <rect
+                          x="0.75"
+                          y="0.75"
+                          width="8.5"
+                          height="11.5"
+                          rx="1.5"
+                          stroke="currentColor"
+                          strokeWidth="1.4"
+                        />
+                      </svg>
+                      Dọc
+                    </button>
+                  </div>
                 </>
               )}
             </div>
@@ -995,101 +1087,168 @@ export default function PrivateVaultClient() {
                 <div
                   style={{
                     display: 'grid',
-                    gridTemplateColumns: 'repeat(auto-fill, minmax(170px, 1fr))',
-                    gap: '16px',
+                    gridTemplateColumns:
+                      cardOrientation === 'landscape'
+                        ? 'repeat(auto-fill, minmax(260px, 1fr))'
+                        : 'repeat(auto-fill, minmax(170px, 1fr))',
+                    gap: cardOrientation === 'landscape' ? '18px' : '16px',
                   }}
                 >
-                  {items.map((item) => (
-                    <button
-                      key={`${item.sourceId}-${item.slug}-${item.id}`}
-                      type="button"
-                      onClick={() => void handleOpenMovie(item)}
-                      style={{
-                        background: 'rgba(20, 20, 28, 0.9)',
-                        border: '1px solid rgba(255,255,255,0.08)',
-                        borderRadius: '10px',
-                        overflow: 'hidden',
-                        padding: 0,
-                        textAlign: 'left',
-                        cursor: 'pointer',
-                        color: '#fff',
-                        display: 'flex',
-                        flexDirection: 'column',
-                      }}
-                    >
-                      <div style={{ position: 'relative', width: '100%', aspectRatio: '2/3', background: '#111' }}>
-                        {item.posterUrl ? (
-                          <img
-                            src={item.posterUrl}
-                            alt={item.name}
-                            referrerPolicy="no-referrer"
-                            loading="lazy"
-                            style={{ width: '100%', height: '100%', objectFit: 'cover', display: 'block' }}
-                          />
-                        ) : (
-                          <div
-                            style={{
-                              width: '100%',
-                              height: '100%',
-                              display: 'flex',
-                              alignItems: 'center',
-                              justifyContent: 'center',
-                              color: '#52525b',
-                            }}
-                          >
-                            <i className="fas fa-film" style={{ fontSize: '2rem' }}></i>
-                          </div>
-                        )}
-                        {(item.quality || item.episodeCurrent) && (
-                          <span
-                            style={{
-                              position: 'absolute',
-                              top: 8,
-                              left: 8,
-                              background: 'rgba(0,0,0,0.78)',
-                              color: '#e9d5ff',
-                              padding: '2px 7px',
-                              borderRadius: '5px',
-                              fontSize: '0.68rem',
-                              fontWeight: 700,
-                            }}
-                          >
-                            {item.episodeCurrent || item.quality}
-                          </span>
-                        )}
-                      </div>
-                      <div style={{ padding: '10px' }}>
+                  {items.map((item) => {
+                    const isLandscape = cardOrientation === 'landscape';
+                    const primaryImg = isLandscape
+                      ? item.thumbUrl || item.posterUrl
+                      : item.posterUrl || item.thumbUrl;
+                    const fallbackImg = isLandscape ? item.posterUrl : item.thumbUrl;
+
+                    return (
+                      <button
+                        key={`${item.sourceId}-${item.slug}-${item.id}`}
+                        type="button"
+                        onClick={() => void handleOpenMovie(item)}
+                        style={{
+                          background: 'rgba(20, 20, 28, 0.92)',
+                          border: '1px solid rgba(255,255,255,0.08)',
+                          borderRadius: '11px',
+                          overflow: 'hidden',
+                          padding: 0,
+                          textAlign: 'left',
+                          cursor: 'pointer',
+                          color: '#fff',
+                          display: 'flex',
+                          flexDirection: 'column',
+                          transition: 'transform 0.2s cubic-bezier(0.16, 1, 0.3, 1), border-color 0.2s ease',
+                        }}
+                      >
                         <div
                           style={{
-                            fontSize: '0.84rem',
-                            fontWeight: 700,
-                            lineHeight: 1.35,
+                            position: 'relative',
+                            width: '100%',
+                            aspectRatio: isLandscape ? '16 / 9' : '2 / 3',
+                            background: '#111420',
                             overflow: 'hidden',
-                            display: '-webkit-box',
-                            WebkitLineClamp: 2,
-                            WebkitBoxOrient: 'vertical',
                           }}
                         >
-                          {item.name}
+                          {primaryImg ? (
+                            <img
+                              src={primaryImg}
+                              alt={item.name}
+                              referrerPolicy="no-referrer"
+                              loading="lazy"
+                              decoding="async"
+                              onError={(e) => {
+                                const img = e.currentTarget;
+                                if (
+                                  fallbackImg &&
+                                  fallbackImg !== primaryImg &&
+                                  !img.dataset.fallbackTried
+                                ) {
+                                  img.dataset.fallbackTried = '1';
+                                  img.src = fallbackImg;
+                                }
+                              }}
+                              style={{
+                                width: '100%',
+                                height: '100%',
+                                objectFit: 'cover',
+                                objectPosition: 'center center',
+                                display: 'block',
+                              }}
+                            />
+                          ) : (
+                            <div
+                              style={{
+                                width: '100%',
+                                height: '100%',
+                                display: 'flex',
+                                alignItems: 'center',
+                                justifyContent: 'center',
+                                color: '#52525b',
+                              }}
+                            >
+                              <i className="fas fa-film" style={{ fontSize: '2rem' }}></i>
+                            </div>
+                          )}
+                          <div
+                            aria-hidden="true"
+                            style={{
+                              position: 'absolute',
+                              inset: 0,
+                              background:
+                                'linear-gradient(180deg, rgba(0,0,0,0.22) 0%, transparent 45%, rgba(0,0,0,0.55) 100%)',
+                              pointerEvents: 'none',
+                            }}
+                          />
+                          {(item.quality || item.episodeCurrent) && (
+                            <span
+                              style={{
+                                position: 'absolute',
+                                top: 8,
+                                left: 8,
+                                background: 'rgba(10, 10, 16, 0.82)',
+                                border: '1px solid rgba(192, 132, 252, 0.32)',
+                                color: '#e9d5ff',
+                                padding: '2px 7px',
+                                borderRadius: '5px',
+                                fontSize: '0.68rem',
+                                fontWeight: 700,
+                                backdropFilter: 'blur(4px)',
+                              }}
+                            >
+                              {item.episodeCurrent || item.quality}
+                            </span>
+                          )}
+                          {item.lang && (
+                            <span
+                              style={{
+                                position: 'absolute',
+                                top: 8,
+                                right: 8,
+                                background: 'rgba(10, 10, 16, 0.82)',
+                                color: '#cbd5e1',
+                                padding: '2px 7px',
+                                borderRadius: '5px',
+                                fontSize: '0.66rem',
+                                fontWeight: 600,
+                              }}
+                            >
+                              {item.lang}
+                            </span>
+                          )}
                         </div>
-                        {(item.originName || item.year) && (
+                        <div style={{ padding: isLandscape ? '11px 12px 12px' : '10px' }}>
                           <div
                             style={{
-                              fontSize: '0.72rem',
-                              color: '#94a3b8',
-                              marginTop: '4px',
-                              whiteSpace: 'nowrap',
+                              fontSize: isLandscape ? '0.88rem' : '0.84rem',
+                              fontWeight: 700,
+                              lineHeight: 1.35,
                               overflow: 'hidden',
-                              textOverflow: 'ellipsis',
+                              display: '-webkit-box',
+                              WebkitLineClamp: 2,
+                              WebkitBoxOrient: 'vertical',
                             }}
                           >
-                            {item.year ? `${item.year} · ` : ''}
-                            {item.originName}
+                            {item.name}
                           </div>
-                        )}
-                      </div>
-                    </button>
-                  ))}
+                          {(item.originName || item.year) && (
+                            <div
+                              style={{
+                                fontSize: '0.74rem',
+                                color: '#94a3b8',
+                                marginTop: '4px',
+                                whiteSpace: 'nowrap',
+                                overflow: 'hidden',
+                                textOverflow: 'ellipsis',
+                              }}
+                            >
+                              {item.year ? `${item.year} · ` : ''}
+                              {item.originName}
+                            </div>
+                          )}
+                        </div>
+                      </button>
+                    );
+                  })}
                 </div>
 
                 {/* Pagination */}

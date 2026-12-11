@@ -64,6 +64,7 @@ export interface PrivateVaultMovieItem {
   name: string;
   originName: string;
   posterUrl: string;
+  thumbUrl: string;
   year: string;
   quality: string;
   lang: string;
@@ -90,6 +91,7 @@ export interface PrivateVaultDetail {
   originName: string;
   content: string;
   posterUrl: string;
+  thumbUrl: string;
   year: string;
   quality: string;
   lang: string;
@@ -324,8 +326,21 @@ function normalizeListItem(raw: any, source: PrivateVaultSourceDef, idx: number)
     raw.origin_name ?? raw.vod_en ?? raw.vod_sub ?? raw.original_title ?? '',
     180
   );
-  const posterRaw = raw.poster_url || raw.thumb_url || raw.vod_pic || raw.poster || raw.thumb || '';
-  const posterUrl = resolveSafeAssetUrl(posterRaw, source.imageBaseUrl, source.baseUrl);
+  const thumbRaw =
+    raw.thumb_url ||
+    raw.backdrop_url ||
+    raw.vod_pic_thumb ||
+    raw.vod_pic_slide ||
+    raw.cover_url ||
+    raw.banner_url ||
+    raw.thumb ||
+    raw.poster_url ||
+    raw.vod_pic ||
+    raw.poster ||
+    '';
+  const posterRaw = raw.poster_url || raw.vod_pic || raw.poster || raw.thumb_url || raw.thumb || '';
+  const thumbUrl = resolveSafeAssetUrl(thumbRaw, source.imageBaseUrl, source.baseUrl);
+  const posterUrl = resolveSafeAssetUrl(posterRaw, source.imageBaseUrl, source.baseUrl) || thumbUrl;
   const year = sanitizePlainText(raw.year ?? raw.vod_year ?? '', 12);
   const quality = sanitizePlainText(raw.quality ?? raw.vod_remarks ?? 'HD', 24);
   const lang = sanitizePlainText(raw.lang ?? raw.vod_lang ?? '', 32);
@@ -337,6 +352,7 @@ function normalizeListItem(raw: any, source: PrivateVaultSourceDef, idx: number)
     name,
     originName,
     posterUrl,
+    thumbUrl: thumbUrl || posterUrl,
     year,
     quality,
     lang,
@@ -400,9 +416,22 @@ function normalizeDetailPayload(
   const name = sanitizePlainText(movieObj.name ?? movieObj.vod_name ?? movieObj.title ?? fallbackSlug, 200);
   const originName = sanitizePlainText(movieObj.origin_name ?? movieObj.vod_en ?? movieObj.original_title ?? '', 200);
   const content = sanitizePlainText(movieObj.content ?? movieObj.vod_content ?? movieObj.description ?? '', 2000);
+  const thumbRaw =
+    movieObj.thumb_url ||
+    movieObj.backdrop_url ||
+    movieObj.vod_pic_thumb ||
+    movieObj.vod_pic_slide ||
+    movieObj.cover_url ||
+    movieObj.banner_url ||
+    movieObj.thumb ||
+    movieObj.poster_url ||
+    movieObj.vod_pic ||
+    movieObj.poster ||
+    '';
   const posterRaw =
-    movieObj.poster_url || movieObj.thumb_url || movieObj.vod_pic || movieObj.poster || movieObj.thumb || '';
-  const posterUrl = resolveSafeAssetUrl(posterRaw, source.imageBaseUrl, source.baseUrl);
+    movieObj.poster_url || movieObj.vod_pic || movieObj.poster || movieObj.thumb_url || movieObj.thumb || '';
+  const thumbUrl = resolveSafeAssetUrl(thumbRaw, source.imageBaseUrl, source.baseUrl);
+  const posterUrl = resolveSafeAssetUrl(posterRaw, source.imageBaseUrl, source.baseUrl) || thumbUrl;
   const year = sanitizePlainText(movieObj.year ?? movieObj.vod_year ?? '', 12);
   const quality = sanitizePlainText(movieObj.quality ?? 'HD', 24);
   const lang = sanitizePlainText(movieObj.lang ?? movieObj.vod_lang ?? '', 32);
@@ -481,6 +510,7 @@ function normalizeDetailPayload(
     originName,
     content,
     posterUrl,
+    thumbUrl: thumbUrl || posterUrl,
     year,
     quality,
     lang,
