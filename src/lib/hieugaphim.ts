@@ -165,11 +165,31 @@ export function validateHieugaphimAudioPath(rawPath: unknown): string {
   }
 }
 
+function isBrokenSyntheticPosterUrl(url: string): boolean {
+  // HieuGaPhim synthesizes fake 404 URLs like https://phimimg.com/upload/vod/20260101/<slug>-poster.jpg when poster is missing
+  return /phimimg\.com\/upload\/vod\/\d{8}\/[^/]+-(poster|thumb)\.(?:jpg|jpeg|webp)$/i.test(url);
+}
+
 function normalizeImageUrl(raw: unknown): string {
-  const s = String(raw || '').replace(/&amp;/g, '&').trim();
+  let s = String(raw || '').replace(/&amp;/g, '&').trim();
   if (!s) return '';
-  if (/^https?:\/\//i.test(s)) return s;
-  return `https://phimimg.com/${s.replace(/^\/+/, '')}`;
+  // Unwrap wsrv.nl image proxy URLs back to direct TMDB/CDN URLs
+  if (/^https?:\/\/(?:images\.)?wsrv\.nl\//i.test(s)) {
+    try {
+      const u = new URL(s);
+      const inner = u.searchParams.get('url');
+      if (inner && /^https?:\/\//i.test(inner)) {
+        s = inner;
+      }
+    } catch {
+      // keep original
+    }
+  }
+  if (!/^https?:\/\//i.test(s)) {
+    s = `https://phimimg.com/${s.replace(/^\/+/, '')}`;
+  }
+  if (isBrokenSyntheticPosterUrl(s)) return '';
+  return s;
 }
 
 function isSeriesItem(item: any): boolean {
@@ -335,7 +355,7 @@ const EMPTY_POOL: StudioAiDubPool = {
  * Used for both fast Studio AI tagging across all catalogs and fuzzy title-to-slug resolution.
  */
 export async function getStudioAiDubPool(timeoutMs = 5000): Promise<StudioAiDubPool> {
-  const cacheKey = 'hg_studio_ai_pool_v2';
+  const cacheKey = 'hg_studio_ai_pool_v3';
   const cached = cacheGet<StudioAiDubPool>(cacheKey);
   if (cached) return cached;
   if (isCircuitOpen()) return EMPTY_POOL;
@@ -375,10 +395,10 @@ export async function getStudioAiDubPool(timeoutMs = 5000): Promise<StudioAiDubP
       const slugSet = new Set<string>();
       const bySlug = new Map<string, HieugaphimMovieItem>();
       const byNormTitle = new Map<string, HieugaphimMovieItem>();
+      const needsPosterRepair: any[] = [];
 
-      for (const raw of rawAll) {
-        const norm = normalizeCatalogItem(raw, { forceStudioAi: true });
-        if (!norm || slugSet.has(norm.slug)) continue;
+      const registerItem = (norm: HieugaphimMovieItem) => {
+        if (slugSet.has(norm.slug)) return;
         slugSet.add(norm.slug);
         bySlug.set(norm.slug, norm);
         items.push(norm);
@@ -387,6 +407,85 @@ export async function getStudioAiDubPool(timeoutMs = 5000): Promise<StudioAiDubP
         const oKey = slugifyVietnamese(norm.origin_name);
         if (nKey && !byNormTitle.has(nKey)) byNormTitle.set(nKey, norm);
         if (oKey && !byNormTitle.has(oKey)) byNormTitle.set(oKey, norm);
+      };
+
+      // Pass 1: register all items that already have verified real poster URLs
+      for (const raw of rawAll) {
+        const norm = normalizeCatalogItem(raw, { forceStudioAi: true });
+        if (norm) {
+          registerItem(norm);
+        } else if (raw?.slug && raw?.name && needsPosterRepair.length < 12) {
+          needsPosterRepair.push(raw);
+        }
+      }
+
+      // Pass 2: repair items that had HieuGaPhim's fake 20260101 404 poster via KKPhim/TopPhim lookup
+      if (needsPosterRepair.length > 0) {
+        const simpleHdrs = { 'User-Agent': HIEUGAPHIM_USER_AGENT, Accept: 'application/json' };
+        const repaired = await Promise.all(
+          needsPosterRepair.map(async (raw) => {
+            const slug = sanitizeHieugaphimSlug(raw.slug);
+            if (!slug || slugSet.has(slug)) return null;
+
+            const nKey = slugifyVietnamese(raw.name);
+            const oKey = slugifyVietnamese(raw.origin_name || '');
+            // Skip duplicate slugs whose title already exists in pool with a valid poster
+            if ((nKey && byNormTitle.has(nKey)) || (oKey && byNormTitle.has(oKey))) {
+              return null;
+            }
+
+            const queryName = String(raw.name || '').split('/')[0].trim();
+            if (queryName.length < 2) return null;
+
+            const [kkRes, tpRes] = await Promise.all([
+              fetchJsonSafe(
+                `${KKPHIM_ORIGIN}/v1/api/tim-kiem?keyword=${encodeURIComponent(queryName)}&limit=3`,
+                simpleHdrs,
+                2200
+              ),
+              fetchJsonSafe(
+                `${HIEUGAPHIM_ORIGIN}/api/tophim?action=search&keyword=${encodeURIComponent(queryName)}&limit=3`,
+                hdrs,
+                2200
+              ),
+            ]);
+
+            const matchBest = (list: any[]): { poster: string; thumb: string } | null => {
+              if (!Array.isArray(list)) return null;
+              const wantKey = slugifyVietnamese(queryName);
+              for (const cand of list) {
+                const cNameKey = slugifyVietnamese(cand?.name || '');
+                const cOrigKey = slugifyVietnamese(cand?.origin_name || cand?.original_name || '');
+                const matchesTitle =
+                  (wantKey && cNameKey && (cNameKey.includes(wantKey) || wantKey.includes(cNameKey))) ||
+                  (wantKey && cOrigKey && (cOrigKey.includes(wantKey) || wantKey.includes(cOrigKey)));
+                if (!matchesTitle) continue;
+                const p = normalizeImageUrl(cand?.poster_url || cand?.thumb_url);
+                const t = normalizeImageUrl(cand?.thumb_url || cand?.poster_url);
+                if (p || t) return { poster: p || t, thumb: t || p };
+              }
+              return null;
+            };
+
+            const foundArt =
+              matchBest(kkRes?.data?.data?.items || []) ||
+              matchBest(tpRes?.data?.items || []);
+
+            if (!foundArt) return null;
+            return normalizeCatalogItem(
+              {
+                ...raw,
+                poster_url: foundArt.poster,
+                thumb_url: foundArt.thumb,
+              },
+              { forceStudioAi: true }
+            );
+          })
+        );
+
+        for (const fixed of repaired) {
+          if (fixed) registerItem(fixed);
+        }
       }
 
       const pool: StudioAiDubPool = { items, slugSet, bySlug, byNormTitle };
@@ -672,7 +771,7 @@ export async function fetchHieugaphimCatalog({
   const animeOnly = safeType === 'hoat-hinh' || safeType === 'anime';
   const excludeAnime = !animeOnly && Boolean(cleanCat && !cleanCat.includes('hieugaphim'));
 
-  const cacheKey = `hg_cat_v2_${safePage}_${safeLimit}_${safeType}_${safeYear}_${safeCat}_${safeCountry}_${
+  const cacheKey = `hg_cat_v3_${safePage}_${safeLimit}_${safeType}_${safeYear}_${safeCat}_${safeCountry}_${
     includeExploreBacking ? 1 : 0
   }_${excludeAnime ? 1 : 0}_${cleanCat}`;
   const cached = cacheGet<{

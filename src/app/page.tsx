@@ -15,29 +15,19 @@ import { probeImageDimensions, upgradeHeroImageUrl } from '@/lib/imageProbe';
 import NetflixHero from '@/components/NetflixHero';
 import NetflixRow from '@/components/NetflixRow';
 import TopRankRow from '@/components/TopRankRow';
+import CinemaSpotlightSection from '@/components/CinemaSpotlightSection';
 
 export const revalidate = 180;
 
 interface HomeSections {
   heroMovies: MovieItem[];
   topRankMovies: MovieItem[];
+  cinemaSpotlightMovies: MovieItem[];
   latestUnique: MovieItem[];
-  vip4kUnique: MovieItem[];
-  auraflixUnique: MovieItem[];
-  hieugaphimUnique: MovieItem[];
-  vsmovNguoncUnique: MovieItem[];
-  dubbedUnique: MovieItem[];
-  subOnlyUnique: MovieItem[];
-  actionUnique: MovieItem[];
-  seriesUnique: MovieItem[];
-  koreaUnique: MovieItem[];
-  chinaAsiaUnique: MovieItem[];
   singleUnique: MovieItem[];
-  usUkUnique: MovieItem[];
-  romanceUnique: MovieItem[];
-  historicalUnique: MovieItem[];
-  japanUnique: MovieItem[];
-  horrorUnique: MovieItem[];
+  singleDubbedUnique: MovieItem[];
+  seriesUnique: MovieItem[];
+  blockbusterSpotlightMovies: MovieItem[];
   tvShowsUnique: MovieItem[];
   animeUnique: MovieItem[];
 }
@@ -51,84 +41,103 @@ interface HomeCacheEntry {
 const HOME_FRESH_TTL = 5 * 60 * 1000;
 const HOME_STALE_TTL = 30 * 60 * 1000;
 
+function isSingleMovieItem(movie: MovieItem): boolean {
+  const t = String(movie.type || '').toLowerCase();
+  if (t === 'single' || t === 'movie') return true;
+  if (t === 'series' || t === 'tvshows') return false;
+  const ep = String(movie.episode_current || '').toLowerCase();
+  if (/tập\s*\d+|tap\s*\d+|\d+\s*\/\s*\d+/i.test(ep)) return false;
+  return ep.includes('full') || ep === 'hd' || ep === 'fhd' || ep === '';
+}
+
+function isSeriesMovieItem(movie: MovieItem): boolean {
+  const t = String(movie.type || '').toLowerCase();
+  if (t === 'series') return true;
+  if (t === 'single' || t === 'movie' || t === 'tvshows') return false;
+  const ep = String(movie.episode_current || '').toLowerCase();
+  return /tập\s*\d+|tap\s*\d+|\d+\s*\/\s*\d+/i.test(ep);
+}
+
+function enhanceSpotlightBackdrop(movie: MovieItem): MovieItem {
+  const upgradedThumb = upgradeHeroImageUrl(movie.thumb_url || '');
+  return {
+    ...movie,
+    thumb_url: upgradedThumb || movie.thumb_url || movie.poster_url,
+  };
+}
+
 async function buildHomeSections(): Promise<HomeSections> {
-  // Fetch multi-source union catalogs (KKPhim + NguonC + VSMOV + PhimHay VIP + Film4K + PhimHD) in parallel
+  // Fetch multi-source union catalogs (KKPhim + OPhim + NguonC + VSMOV + PhimHay VIP + Film4K + AuraFlix + HieuGaPhim) in parallel
   const [
     animeCatalog,
     exclusiveFeeds,
+    theaterRes,
     latestP1Res,
     latestP2Res,
+    singleP1Res,
+    singleP2Res,
+    singleDubRes,
     thuyetMinhRes,
     longTiengRes,
-    vietsubRes,
-    seriesRes,
-    singleRes,
-    tvShowsRes,
+    seriesP1Res,
+    seriesP2Res,
     actionRes,
-    koreaRes,
     usUkRes,
-    romanceRes,
-    historicalRes,
-    japanP1Res,
-    japanP2Res,
-    horrorRes,
+    koreaRes,
+    tvShowsRes,
   ] = await Promise.all([
     getKnownAnimeCatalog(),
     getMultiSourceExclusiveFeeds(),
+    getMoviesByType('phim-chieu-rap', 1),
     getLatestMovies(1),
     getLatestMovies(2),
+    getMoviesByType('phim-le', 1),
+    getMoviesByType('phim-le', 2),
+    getMoviesByType('phim-le-thuyet-minh', 1),
     getMoviesByType('phim-thuyet-minh', 1),
     getMoviesByType('phim-long-tieng', 1),
-    getMoviesByType('phim-vietsub', 1),
     getMoviesByType('phim-bo', 1),
-    getMoviesByType('phim-le', 1),
-    getMoviesByType('tv-shows', 1),
+    getMoviesByType('phim-bo', 2),
     getMoviesByGenre('hanh-dong', 1),
-    getMoviesByCountry('han-quoc', 1),
     getMoviesByCountry('au-my', 1),
-    getMoviesByGenre('tinh-cam', 1),
-    getMoviesByGenre('co-trang', 1),
-    getMoviesByCountry('nhat-ban', 1),
-    getMoviesByCountry('nhat-ban', 2),
-    getMoviesByGenre('kinh-di', 1),
+    getMoviesByCountry('han-quoc', 1),
+    getMoviesByType('tv-shows', 1),
   ]);
 
   const { animeSlugs, animeTitleKeys, animeMovies: rawAnimePool } = animeCatalog;
   const { vip4kPool, auraflixPool, hieugaphimPool, vsmovNguoncPool, chinaAsiaPool } = exclusiveFeeds;
 
+  const theaterRawPool = theaterRes?.data?.items || [];
   const latestPool = [
     ...(latestP1Res?.data?.items || []),
     ...(latestP2Res?.data?.items || []),
   ];
-  const dubbedPool = [
+  const singlePool = [
+    ...(singleP1Res?.data?.items || []),
+    ...(singleP2Res?.data?.items || []),
+  ];
+  const singleDubbedPool = [
+    ...(singleDubRes?.data?.items || []),
     ...(thuyetMinhRes?.data?.items || []),
     ...(longTiengRes?.data?.items || []),
+    ...singlePool,
     ...hieugaphimPool,
     ...vip4kPool,
     ...vsmovNguoncPool,
-  ].filter((m) => getMovieAudioType(m) === 'thuyet-minh');
-  const subOnlyPool = [
-    ...(vietsubRes?.data?.items || []),
-    ...auraflixPool,
-    ...vip4kPool,
-    ...vsmovNguoncPool,
-  ].filter((m) => getMovieAudioType(m) === 'vietsub');
-  const seriesPool = seriesRes?.data?.items || [];
-  const singlePool = singleRes?.data?.items || [];
-  const actionPool = actionRes?.data?.items || [];
-  const koreaPool = koreaRes?.data?.items || [];
-  const usUkPool = usUkRes?.data?.items || [];
-  const romancePool = romanceRes?.data?.items || [];
-  const historicalPool = historicalRes?.data?.items || [];
-  const japanLiveActionPool = [
-    ...(japanP1Res?.data?.items || []),
-    ...(japanP2Res?.data?.items || []),
+  ].filter((m) => isSingleMovieItem(m) && getMovieAudioType(m) === 'thuyet-minh');
+
+  const seriesPool = [
+    ...(seriesP1Res?.data?.items || []),
+    ...(seriesP2Res?.data?.items || []),
   ];
-  const horrorPool = horrorRes?.data?.items || [];
+  const actionPool = actionRes?.data?.items || [];
+  const usUkPool = usUkRes?.data?.items || [];
+  const koreaPool = koreaRes?.data?.items || [];
   const tvShowsPool = tvShowsRes?.data?.items || [];
 
-  // Curate top-ranked blockbusters & chart-topping recent releases across ALL sources for Hero Billboard
+  // Curate top-ranked blockbusters & chart-topping recent releases across ALL sources for Hero Billboard & Phim Bom Tấn
   const blockbusterSources: MovieItem[][] = [
+    theaterRawPool,
     vip4kPool,
     auraflixPool,
     hieugaphimPool,
@@ -140,9 +149,7 @@ async function buildHomeSections(): Promise<HomeSections> {
     singlePool,
     latestPool,
     seriesPool,
-    dubbedPool,
-    historicalPool,
-    horrorPool,
+    singleDubbedPool,
   ];
   const candidateMap = new Map<string, { movie: MovieItem; poolHits: number }>();
   for (const pool of blockbusterSources) {
@@ -157,7 +164,6 @@ async function buildHomeSections(): Promise<HomeSections> {
       const existing = candidateMap.get(key);
       if (existing) {
         existing.poolHits += 1;
-        // Prefer richer metadata (rating, chieurap, higher sourceCount, longer content)
         const prev = existing.movie;
         existing.movie = {
           ...prev,
@@ -165,6 +171,7 @@ async function buildHomeSections(): Promise<HomeSections> {
           rating: Math.max(prev.rating || 0, item.rating || 0) || undefined,
           voteCount: Math.max(prev.voteCount || 0, item.voteCount || 0) || undefined,
           sourceCount: Math.max(prev.sourceCount || 0, item.sourceCount || 0) || undefined,
+          time: (prev.time?.length || 0) >= (item.time?.length || 0) ? prev.time : item.time,
           content: (prev.content?.length || 0) >= (item.content?.length || 0) ? prev.content : item.content,
           category: (prev.category?.length || 0) >= (item.category?.length || 0) ? prev.category : item.category,
           country: (prev.country?.length || 0) >= (item.country?.length || 0) ? prev.country : item.country,
@@ -191,7 +198,6 @@ async function buildHomeSections(): Promise<HomeSections> {
   const scoreBlockbuster = (movie: MovieItem, poolHits: number): number => {
     const q = (movie.quality || '').toUpperCase();
     const ep = (movie.episode_current || '').toLowerCase();
-    // Exclude trailers / CAM / TS low-grade rips from Hero Billboard
     if (
       q.includes('CAM') ||
       q.includes('TS') ||
@@ -282,6 +288,23 @@ async function buildHomeSections(): Promise<HomeSections> {
       chartTag: resolveChartTag(entry.movie, entry.poolHits),
     }));
 
+  // Curated Cinema / Theater pool (prioritizing verified theatrical releases with distinct backdrop + poster)
+  const theaterCuratedPool: MovieItem[] = [
+    ...theaterRawPool,
+    ...blockbusterPool.filter((m) => m.chieurap),
+    ...vip4kPool.filter((m) => isSingleMovieItem(m)),
+    ...auraflixPool.filter((m) => isSingleMovieItem(m)),
+    ...singlePool.filter((m) => m.chieurap),
+  ].sort((a, b) => {
+    const aHasDualArt = a.thumb_url && a.poster_url && a.thumb_url !== a.poster_url ? 1 : 0;
+    const bHasDualArt = b.thumb_url && b.poster_url && b.thumb_url !== b.poster_url ? 1 : 0;
+    if (bHasDualArt !== aHasDualArt) return bHasDualArt - aHasDualArt;
+    const aChieu = a.chieurap ? 1 : 0;
+    const bChieu = b.chieurap ? 1 : 0;
+    if (bChieu !== aChieu) return bChieu - aChieu;
+    return (Number(b.year) || 0) - (Number(a.year) || 0);
+  });
+
   // Global cross-row deduplicator (tracks exact slugs and normalized titles)
   const usedSlugs = new Set<string>();
   const usedTitles = new Set<string>();
@@ -346,7 +369,6 @@ async function buildHomeSections(): Promise<HomeSections> {
         }
       }
 
-      // Some sources swap poster_url and thumb_url — check posterCandidate if thumb wasn't crisp landscape
       if (
         (!chosenDim || chosenDim.width < 1000) &&
         posterCandidate &&
@@ -382,8 +404,6 @@ async function buildHomeSections(): Promise<HomeSections> {
     (entry): entry is NonNullable<typeof entry> => entry !== null
   );
 
-  // Strictly prioritize razor-sharp HD/4K (>= 1000px wide, >= 540px tall) horizontal banners first;
-  // only top up with sharp 760px+ landscape banners if fewer than 10 ultra-HD ones exist.
   const ultraSharpLandscape = validLandscapeHeroes
     .filter((e) => e.width >= 1000 && e.height >= 540)
     .map((e) => e.movie);
@@ -407,34 +427,99 @@ async function buildHomeSections(): Promise<HomeSections> {
     chartTag: m.chartTag || `TOP BXH ${m.year && m.year >= 2025 ? m.year : 'MỚI'}`,
   }));
 
+  // 1. Top 10 phim hot nhất
+  const topRankMovies = takeUnique(
+    [blockbusterPool, latestPool, vip4kPool, auraflixPool, vsmovNguoncPool, koreaPool, actionPool],
+    10,
+    'live-action'
+  );
+
+  // 2. Phim Chiếu Rạp (Cinema Spotlight showcase — 12 movies with genres + upgraded HD backdrop)
+  const cinemaSpotlightMovies = takeUnique(
+    [theaterCuratedPool, singlePool],
+    12,
+    'live-action',
+    true
+  ).map(enhanceSpotlightBackdrop);
+
+  // 7. Phim Bom Tấn (Reserve early so it receives crisp high-impact blockbuster titles with HD backdrops)
+  const blockbusterSpotlightMovies = takeUnique(
+    [
+      verifiedHeroPool,
+      blockbusterPool,
+      actionPool,
+      usUkPool,
+      vip4kPool,
+      auraflixPool,
+    ],
+    12,
+    'live-action',
+    true
+  ).map(enhanceSpotlightBackdrop);
+
+  // 3. Phim mới cập nhật
+  const latestUnique = takeUnique(
+    [latestPool, vip4kPool, auraflixPool, hieugaphimPool, vsmovNguoncPool],
+    20,
+    'live-action'
+  );
+
+  // 5. Phim lẻ thuyết minh (Reserve before generic Phim lẻ so dubbed single movies are rich & distinct)
+  const singleDubbedUnique = takeUnique(
+    [singleDubbedPool],
+    20,
+    'live-action'
+  );
+
+  // 4. Phim lẻ
+  const singleUnique = takeUnique(
+    [
+      singlePool.filter(isSingleMovieItem),
+      vip4kPool.filter(isSingleMovieItem),
+      auraflixPool.filter(isSingleMovieItem),
+      hieugaphimPool.filter(isSingleMovieItem),
+      vsmovNguoncPool.filter(isSingleMovieItem),
+      usUkPool.filter(isSingleMovieItem),
+    ],
+    20,
+    'live-action'
+  );
+
+  // 6. Phim Bộ
+  const seriesUnique = takeUnique(
+    [
+      seriesPool,
+      koreaPool.filter(isSeriesMovieItem),
+      chinaAsiaPool.filter(isSeriesMovieItem),
+      vsmovNguoncPool.filter(isSeriesMovieItem),
+    ],
+    20,
+    'live-action'
+  );
+
+  // 8. TV Shows & Truyền Hình Thực Tế
+  const tvShowsUnique = takeUnique([tvShowsPool], 20, 'live-action');
+
+  // 9. Phim hoạt hình
+  const animeUnique = takeUnique([rawAnimePool], 20, 'anime');
+
   return {
     heroMovies: rawHeroMovies,
-    topRankMovies: takeUnique([blockbusterPool, latestPool, vip4kPool, vsmovNguoncPool, koreaPool, actionPool, seriesPool], 10, 'live-action'),
-    latestUnique: takeUnique([latestPool, vip4kPool, vsmovNguoncPool, seriesPool, singlePool], 20, 'live-action'),
-    vip4kUnique: takeUnique([vip4kPool], 20, 'live-action'),
-    auraflixUnique: takeUnique([auraflixPool], 20, 'live-action'),
-    hieugaphimUnique: takeUnique([hieugaphimPool], 20, 'live-action'),
-    vsmovNguoncUnique: takeUnique([vsmovNguoncPool], 20, 'live-action'),
-    dubbedUnique: takeUnique([dubbedPool], 20, 'live-action'),
-    subOnlyUnique: takeUnique([subOnlyPool], 20, 'live-action'),
-    actionUnique: takeUnique([actionPool, singlePool], 20, 'live-action'),
-    seriesUnique: takeUnique([seriesPool, vsmovNguoncPool], 20, 'live-action'),
-    koreaUnique: takeUnique([koreaPool], 20, 'live-action'),
-    chinaAsiaUnique: takeUnique([chinaAsiaPool], 20, 'live-action'),
-    singleUnique: takeUnique([singlePool, vip4kPool], 20, 'live-action'),
-    usUkUnique: takeUnique([usUkPool], 20, 'live-action'),
-    romanceUnique: takeUnique([romancePool], 20, 'live-action'),
-    historicalUnique: takeUnique([historicalPool], 20, 'live-action'),
-    japanUnique: takeUnique([japanLiveActionPool], 20, 'live-action'),
-    horrorUnique: takeUnique([horrorPool], 20, 'live-action'),
-    tvShowsUnique: takeUnique([tvShowsPool], 20, 'live-action'),
-    animeUnique: takeUnique([rawAnimePool], 20, 'anime'),
+    topRankMovies,
+    cinemaSpotlightMovies,
+    latestUnique,
+    singleUnique,
+    singleDubbedUnique,
+    seriesUnique,
+    blockbusterSpotlightMovies,
+    tvShowsUnique,
+    animeUnique,
   };
 }
 
 async function getHomeSections(): Promise<HomeSections> {
   const g = globalThis as any;
-  const cached: HomeCacheEntry | undefined = g.__nuiphimHomeCache;
+  const cached: HomeCacheEntry | undefined = g.__nuiphimHomeCacheV2;
   const now = Date.now();
 
   if (cached) {
@@ -442,12 +527,12 @@ async function getHomeSections(): Promise<HomeSections> {
       return cached.data;
     }
     if (now < cached.staleExpiry) {
-      if (!g.__nuiphimHomeInflight) {
-        g.__nuiphimHomeInflight = buildHomeSections()
+      if (!g.__nuiphimHomeInflightV2) {
+        g.__nuiphimHomeInflightV2 = buildHomeSections()
           .then((data) => {
             if (data.heroMovies.length > 0 || data.latestUnique.length > 0) {
               const t = Date.now();
-              g.__nuiphimHomeCache = {
+              g.__nuiphimHomeCacheV2 = {
                 data,
                 expiry: t + HOME_FRESH_TTL,
                 staleExpiry: t + HOME_STALE_TTL,
@@ -456,22 +541,22 @@ async function getHomeSections(): Promise<HomeSections> {
             return data;
           })
           .finally(() => {
-            g.__nuiphimHomeInflight = null;
+            g.__nuiphimHomeInflightV2 = null;
           });
       }
       return cached.data;
     }
   }
 
-  if (g.__nuiphimHomeInflight) {
-    return g.__nuiphimHomeInflight;
+  if (g.__nuiphimHomeInflightV2) {
+    return g.__nuiphimHomeInflightV2;
   }
 
   const promise = buildHomeSections()
     .then((data) => {
       if (data.heroMovies.length > 0 || data.latestUnique.length > 0) {
         const t = Date.now();
-        g.__nuiphimHomeCache = {
+        g.__nuiphimHomeCacheV2 = {
           data,
           expiry: t + HOME_FRESH_TTL,
           staleExpiry: t + HOME_STALE_TTL,
@@ -480,10 +565,10 @@ async function getHomeSections(): Promise<HomeSections> {
       return data;
     })
     .finally(() => {
-      g.__nuiphimHomeInflight = null;
+      g.__nuiphimHomeInflightV2 = null;
     });
 
-  g.__nuiphimHomeInflight = promise;
+  g.__nuiphimHomeInflightV2 = promise;
   return promise;
 }
 
@@ -491,23 +576,12 @@ export default async function HomePage() {
   const {
     heroMovies,
     topRankMovies,
+    cinemaSpotlightMovies,
     latestUnique,
-    vip4kUnique,
-    auraflixUnique,
-    hieugaphimUnique,
-    vsmovNguoncUnique,
-    dubbedUnique,
-    subOnlyUnique,
-    actionUnique,
-    seriesUnique,
-    koreaUnique,
-    chinaAsiaUnique,
     singleUnique,
-    usUkUnique,
-    romanceUnique,
-    historicalUnique,
-    japanUnique,
-    horrorUnique,
+    singleDubbedUnique,
+    seriesUnique,
+    blockbusterSpotlightMovies,
     tvShowsUnique,
     animeUnique,
   } = await getHomeSections();
@@ -517,9 +591,9 @@ export default async function HomePage() {
       {/* Billboard Hero Banner with multi-slide */}
       {heroMovies.length > 0 && <NetflixHero movies={heroMovies} />}
 
-      {/* Main Rows Container */}
+      {/* Main Content Sections (Restructured & Reordered) */}
       <main className="rows-container" id="rows-container">
-        {/* Top 10 phim hot nhất */}
+        {/* 1. Top 10 phim hot nhất */}
         {topRankMovies.length > 0 && (
           <TopRankRow
             title="Top 10 phim hot nhất 🔥"
@@ -527,160 +601,63 @@ export default async function HomePage() {
           />
         )}
 
-        {/* Mới cập nhật (Tổng hợp đa nguồn) */}
+        {/* 2. Phim Chiếu Rạp (Spotlight Showcase) */}
+        {cinemaSpotlightMovies.length > 0 && (
+          <CinemaSpotlightSection
+            id="section-phim-chieu-rap"
+            title="Phim Chiếu Rạp"
+            viewAllLink="/danh-sach/phim-chieu-rap"
+            movies={cinemaSpotlightMovies}
+          />
+        )}
+
+        {/* 3. Phim mới cập nhật */}
         {latestUnique.length > 0 && (
           <NetflixRow
-            title="Mới cập nhật"
+            title="Phim mới cập nhật"
             viewAllLink="/danh-sach/phim-moi-cap-nhat"
             movies={latestUnique}
           />
         )}
 
-        {/* Tuyển Chọn 4K & PhimHay VIP · Film4K */}
-        {vip4kUnique.length > 0 && (
-          <NetflixRow
-            title="Kho Phim 4K & PhimHay VIP Tuyển Chọn ✨"
-            viewAllLink="/danh-sach/kho-film4k"
-            movies={vip4kUnique}
-          />
-        )}
-
-        {/* AuraFlix VIP · ViCDN FHD & AuraFlix CMS */}
-        {auraflixUnique.length > 0 && (
-          <NetflixRow
-            title="Kho Phim AuraFlix VIP • ViCDN FHD ⚡"
-            viewAllLink="/danh-sach/kho-auraflix"
-            movies={auraflixUnique}
-          />
-        )}
-
-        {/* HieuGaPhim · Thuyết Minh AI Studio */}
-        {hieugaphimUnique.length > 0 && (
-          <NetflixRow
-            title="Kho HieuGaPhim • Thuyết Minh AI Studio 🎙️"
-            viewAllLink="/danh-sach/kho-hieugaphim"
-            movies={hieugaphimUnique}
-          />
-        )}
-
-        {/* Phim Hot Đa Nguồn · VSMOV · NguonC · PhimHD */}
-        {vsmovNguoncUnique.length > 0 && (
-          <NetflixRow
-            title="Phim Hot Đa Nguồn · VSMOV & NguonC 🎬"
-            viewAllLink="/danh-sach/phim-moi-cap-nhat"
-            movies={vsmovNguoncUnique}
-          />
-        )}
-
-        {/* Phim Thuyết Minh & Lồng Tiếng */}
-        {dubbedUnique.length > 0 && (
-          <NetflixRow
-            title="Phim Thuyết Minh & Lồng Tiếng 🎙️"
-            viewAllLink="/danh-sach/phim-thuyet-minh"
-            movies={dubbedUnique}
-          />
-        )}
-
-        {/* Phim Phụ Đề Vietsub */}
-        {subOnlyUnique.length > 0 && (
-          <NetflixRow
-            title="Phim Phụ Đề Vietsub Chọn Lọc 💬"
-            viewAllLink="/danh-sach/phim-vietsub"
-            movies={subOnlyUnique}
-          />
-        )}
-
-        {/* Phim Chiếu Rạp & Hành Động Bom Tấn */}
-        {actionUnique.length > 0 && (
-          <NetflixRow
-            title="Phim Chiếu Rạp & Hành Động Bom Tấn 🎬"
-            viewAllLink="/the-loai/hanh-dong"
-            movies={actionUnique}
-          />
-        )}
-
-        {/* Phim Bộ đáng xem */}
-        {seriesUnique.length > 0 && (
-          <NetflixRow
-            title="Phim Bộ đáng xem"
-            viewAllLink="/danh-sach/phim-bo"
-            movies={seriesUnique}
-          />
-        )}
-
-        {/* Phim Hàn Quốc Đặc Sắc */}
-        {koreaUnique.length > 0 && (
-          <NetflixRow
-            title="Phim Hàn Quốc Đặc Sắc 🇰🇷"
-            viewAllLink="/quoc-gia/han-quoc"
-            movies={koreaUnique}
-          />
-        )}
-
-        {/* Phim Trung Quốc & Hoa Ngữ Đỉnh Cao */}
-        {chinaAsiaUnique.length > 0 && (
-          <NetflixRow
-            title="Phim Trung Quốc & Hoa Ngữ Đỉnh Cao 🐉"
-            viewAllLink="/quoc-gia/trung-quoc"
-            movies={chinaAsiaUnique}
-          />
-        )}
-
-        {/* Phim Lẻ tuyển chọn */}
+        {/* 4. Phim lẻ */}
         {singleUnique.length > 0 && (
           <NetflixRow
-            title="Phim Lẻ tuyển chọn"
+            title="Phim lẻ"
             viewAllLink="/danh-sach/phim-le"
             movies={singleUnique}
           />
         )}
 
-        {/* Phim Âu Mỹ Đặc Sắc */}
-        {usUkUnique.length > 0 && (
+        {/* 5. Phim lẻ thuyết minh */}
+        {singleDubbedUnique.length > 0 && (
           <NetflixRow
-            title="Phim Âu Mỹ Đặc Sắc 🇺🇸"
-            viewAllLink="/quoc-gia/au-my"
-            movies={usUkUnique}
+            title="Phim lẻ thuyết minh"
+            viewAllLink="/danh-sach/phim-le-thuyet-minh"
+            movies={singleDubbedUnique}
           />
         )}
 
-        {/* Phim Tình Cảm Lãng Mạn */}
-        {romanceUnique.length > 0 && (
+        {/* 6. Phim Bộ */}
+        {seriesUnique.length > 0 && (
           <NetflixRow
-            title="Phim Tình Cảm Lãng Mạn 💕"
-            viewAllLink="/the-loai/tinh-cam"
-            movies={romanceUnique}
+            title="Phim Bộ"
+            viewAllLink="/danh-sach/phim-bo"
+            movies={seriesUnique}
           />
         )}
 
-        {/* Phim Cổ Trang */}
-        {historicalUnique.length > 0 && (
-          <NetflixRow
-            title="Phim Cổ Trang Kịch Tính ⚔️"
-            viewAllLink="/the-loai/co-trang"
-            movies={historicalUnique}
+        {/* 7. Phim bom tấn (Spotlight Showcase) */}
+        {blockbusterSpotlightMovies.length > 0 && (
+          <CinemaSpotlightSection
+            id="section-phim-bom-tan"
+            title="Phim bom tấn"
+            viewAllLink="/danh-sach/phim-bom-tan"
+            movies={blockbusterSpotlightMovies}
           />
         )}
 
-        {/* Phim Nhật Bản Tuyển Chọn (Live-action only) */}
-        {japanUnique.length > 0 && (
-          <NetflixRow
-            title="Phim Nhật Bản Tuyển Chọn 🇯🇵"
-            viewAllLink="/quoc-gia/nhat-ban"
-            movies={japanUnique}
-          />
-        )}
-
-        {/* Phim Kinh Dị & Bí Ẩn */}
-        {horrorUnique.length > 0 && (
-          <NetflixRow
-            title="Phim Kinh Dị & Bí Ẩn 👻"
-            viewAllLink="/the-loai/kinh-di"
-            movies={horrorUnique}
-          />
-        )}
-
-        {/* TV Shows */}
+        {/* 8. TV Shows & Truyền Hình Thực Tế */}
         {tvShowsUnique.length > 0 && (
           <NetflixRow
             title="TV Shows & Truyền Hình Thực Tế"
@@ -689,10 +666,10 @@ export default async function HomePage() {
           />
         )}
 
-        {/* Anime & Hoạt Hình Chọn Lọc (Dedicated Animation Row) */}
+        {/* 9. Phim hoạt hình */}
         {animeUnique.length > 0 && (
           <NetflixRow
-            title="Anime & Hoạt Hình Chọn Lọc ✨"
+            title="Phim hoạt hình"
             viewAllLink="/danh-sach/hoat-hinh"
             movies={animeUnique}
           />

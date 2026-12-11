@@ -1,11 +1,12 @@
 import { NextRequest, NextResponse } from 'next/server';
-import { harvestSubtitlesForMovie } from '@/lib/subtitles';
+import { harvestSubtitlesForMovie, isSafePublicHttpUrl } from '@/lib/subtitles';
 
 export const dynamic = 'force-dynamic';
 
 /**
- * GET /api/subtitles/harvest?slug=...&title=...&originName=...&year=2024&type=movie&season=1&episode=1&offset=0
- * Harvests & scores Vietnamese/English subtitles from Film4K, OpenSubtitles REST/v3, YTS-Subs, and VNStream.
+ * GET /api/subtitles/harvest?slug=...&title=...&originName=...&year=2024&type=movie&season=1&episode=1&imdbId=tt...&tmdbId=...&streamUrl=...
+ * Harvests & scores Vietnamese/English subtitles in full parallel across Film4K, HieuGaPhim, OpenSubtitles REST/v3,
+ * YTS-Subs, YIFYSubtitles, Subf2m, SubtitleCat, VNStream, Gestdown, and HLS embedded tracks.
  */
 export async function GET(request: NextRequest) {
   const { searchParams } = new URL(request.url);
@@ -37,6 +38,22 @@ export async function GET(request: NextRequest) {
   const offsetRaw = Number.parseFloat((searchParams.get('offset') || '0').trim());
   const offsetSec = Number.isFinite(offsetRaw) && Math.abs(offsetRaw) <= 120 ? offsetRaw : 0;
 
+  const rawImdb = (searchParams.get('imdbId') || '').trim();
+  const imdbId = /^tt\d{4,12}$/i.test(rawImdb) ? rawImdb.toLowerCase() : undefined;
+
+  const rawTmdb = (searchParams.get('tmdbId') || '').trim();
+  const tmdbId = /^\d{1,10}$/.test(rawTmdb) ? rawTmdb : undefined;
+
+  const rawStreamUrl = (searchParams.get('streamUrl') || '').trim().slice(0, 1200);
+  const streamUrl =
+    rawStreamUrl && isSafePublicHttpUrl(rawStreamUrl) && rawStreamUrl.toLowerCase().includes('.m3u8')
+      ? rawStreamUrl
+      : undefined;
+
+  const modeParam = (searchParams.get('mode') || 'all').trim().toLowerCase();
+  const mode: 'fast' | 'deep' | 'all' =
+    modeParam === 'fast' || modeParam === 'deep' ? modeParam : 'all';
+
   try {
     const result = await harvestSubtitlesForMovie({
       slug,
@@ -48,17 +65,26 @@ export async function GET(request: NextRequest) {
       episode,
       episodeName,
       offsetSec,
+      imdbId,
+      tmdbId,
+      streamUrl,
+      mode,
     });
 
     const viCount = result.candidates.filter((c) => c.verifiedVietnamese).length;
     const enCount = result.candidates.filter((c) => !c.verifiedVietnamese).length;
+    const distinctSources = new Set(
+      result.candidates.map((c) => String(c.source || '').replace(/\s*#\d+$/, '').trim())
+    );
 
     return NextResponse.json({
       ok: result.candidates.length > 0,
+      mode,
       imdbId: result.imdbId,
       season,
       episode,
       count: result.candidates.length,
+      sourcesCount: distinctSources.size,
       viCount,
       enCount,
       candidates: result.candidates.map((c) => ({

@@ -26,7 +26,7 @@ export function upgradeHeroImageUrl(rawUrl: string): string {
   const resolved = getImageUrl(rawUrl);
   if (!resolved || resolved.includes('placehold.co')) return '';
   if (resolved.includes('image.tmdb.org/t/p/')) {
-    return resolved.replace(/\/t\/p\/(w300|w500|w780)\//i, '/t/p/w1280/');
+    return resolved.replace(/\/t\/p\/(w300|w400|w500|w780)\//i, '/t/p/w1280/');
   }
   return resolved;
 }

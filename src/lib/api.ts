@@ -192,7 +192,7 @@ export function slimMovieCard(movie: MovieItem, keepShortContent = false): Movie
     ...(sources ? { sources } : {}),
     ...(sourceCount ? { sourceCount } : {}),
     ...(keepShortContent && Array.isArray(movie.category) && movie.category.length > 0
-      ? { category: movie.category.slice(0, 3) }
+      ? { category: movie.category.slice(0, 5) }
       : {}),
     ...(keepShortContent && Array.isArray(movie.country) && movie.country.length > 0
       ? { country: movie.country.slice(0, 2) }
@@ -1793,32 +1793,55 @@ export async function getMoviesByType(type: string, page: number = 1): Promise<M
   const titleMap: Record<string, string> = {
     'phim-bo': 'Phim Bộ',
     'phim-le': 'Phim Lẻ',
-    'hoat-hinh': 'Hoạt Hình & Anime',
-    'tv-shows': 'TV Shows',
+    'hoat-hinh': 'Phim Hoạt Hình',
+    'tv-shows': 'TV Shows & Truyền Hình Thực Tế',
     'phim-thuyet-minh': 'Phim Thuyết Minh',
     'phim-long-tieng': 'Phim Lồng Tiếng',
     'phim-vietsub': 'Phim Phụ Đề (Vietsub)',
+    'phim-chieu-rap': 'Phim Chiếu Rạp',
+    'phim-le-thuyet-minh': 'Phim Lẻ Thuyết Minh',
+    'phim-bom-tan': 'Phim Bom Tấn',
   };
 
   const isAudioFilter =
-    type === 'phim-thuyet-minh' || type === 'phim-long-tieng' || type === 'phim-vietsub';
+    type === 'phim-thuyet-minh' ||
+    type === 'phim-long-tieng' ||
+    type === 'phim-vietsub' ||
+    type === 'phim-le-thuyet-minh';
+  const isTheaterType = type === 'phim-chieu-rap';
+  const isBlockbusterType = type === 'phim-bom-tan';
+  const isSingleOnlyType = type === 'phim-le' || type === 'phim-le-thuyet-minh' || isTheaterType;
+
+  const kkApiEndpoint = isBlockbusterType
+    ? `https://phimapi.com/v1/api/the-loai/hanh-dong?page=${page}&limit=24`
+    : type === 'phim-le-thuyet-minh'
+    ? `https://phimapi.com/v1/api/danh-sach/phim-le?page=${page}&limit=24&sort_lang=thuyet-minh`
+    : `https://phimapi.com/v1/api/danh-sach/${type}?page=${page}&limit=24`;
 
   const nguoncUrl =
     type === 'phim-bo' || type === 'phim-le' || type === 'hoat-hinh' || type === 'tv-shows'
       ? `https://phim.nguonc.com/api/films/danh-sach/${type}?page=${page}`
+      : isSingleOnlyType
+      ? `https://phim.nguonc.com/api/films/danh-sach/phim-le?page=${page}`
+      : isBlockbusterType
+      ? `https://phim.nguonc.com/api/films/the-loai/hanh-dong?page=${page}`
       : isAudioFilter
       ? `https://phim.nguonc.com/api/films/phim-moi-cap-nhat?page=${page}`
       : null;
 
   const vsmovUrl =
-    type === 'phim-bo' || type === 'phim-le' || type === 'hoat-hinh' || type === 'tv-shows'
+    type === 'phim-bo' || type === 'phim-le' || type === 'hoat-hinh' || type === 'tv-shows' || isTheaterType
       ? `https://vsmov.com/api/danh-sach/${type}?page=${page}`
+      : type === 'phim-le-thuyet-minh'
+      ? `https://vsmov.com/api/danh-sach/phim-le?page=${page}`
+      : isBlockbusterType
+      ? `https://vsmov.com/api/the-loai/hanh-dong?page=${page}`
       : isAudioFilter
       ? `https://vsmov.com/api/danh-sach/phim-moi-cap-nhat?page=${page}`
       : null;
 
   const phimhayUrl =
-    type === 'phim-le'
+    type === 'phim-le' || type === 'phim-le-thuyet-minh' || isTheaterType || isBlockbusterType
       ? `https://api.phimhay.lat/api/movie/filterV2?type=1&page=${page}&limit=24`
       : type === 'phim-bo'
       ? `https://api.phimhay.lat/api/movie/filterV2?type=2&page=${page}&limit=24`
@@ -1830,17 +1853,17 @@ export async function getMoviesByType(type: string, page: number = 1): Promise<M
     type === 'tv-shows'
       ? Promise.resolve({ items: [] as MovieItem[], total: 0, totalPages: 1, more: false })
       : fetchFiml4kCatalog({
-          category: type,
+          category: isBlockbusterType ? 'phim-le' : isTheaterType ? 'phim-le' : type,
           page,
           limit: 24,
-          type: type === 'phim-le' ? 'movie' : type === 'phim-bo' ? 'tv' : '',
-          genre: type === 'hoat-hinh' ? 'hoat-hinh' : '',
-          dubOnly: type === 'phim-thuyet-minh' || type === 'phim-long-tieng',
+          type: isSingleOnlyType || isBlockbusterType ? 'movie' : type === 'phim-bo' ? 'tv' : '',
+          genre: type === 'hoat-hinh' ? 'hoat-hinh' : isBlockbusterType ? 'hanh-dong' : '',
+          dubOnly: type === 'phim-thuyet-minh' || type === 'phim-long-tieng' || type === 'phim-le-thuyet-minh',
           timeoutMs: 3600,
         });
 
   const [kkData, nguoncData, vsmovData, phimhayData, film4kRes, auraflixItems, hieugaphimRes] = await Promise.all([
-    fetchRaw<any>(`https://phimapi.com/v1/api/danh-sach/${type}?page=${page}&limit=24`, 180, 3200),
+    fetchRaw<any>(kkApiEndpoint, 180, 3200),
     nguoncUrl ? fetchRaw<any>(nguoncUrl, 180, 3200) : Promise.resolve(null),
     vsmovUrl ? fetchRaw<any>(vsmovUrl, 180, 3400) : Promise.resolve(null),
     phimhayUrl
@@ -1850,9 +1873,19 @@ export async function getMoviesByType(type: string, page: number = 1): Promise<M
         })
       : Promise.resolve(null),
     film4kTypePromise,
-    fetchAuraflixCatalog({ type, page, limit: 24, excludeAnime: type !== 'hoat-hinh' }),
+    fetchAuraflixCatalog({
+      type: isSingleOnlyType || isBlockbusterType ? 'phim-le' : type,
+      page,
+      limit: 24,
+      excludeAnime: type !== 'hoat-hinh',
+    }),
     fetchHieugaphimCatalog({
-      type: type === 'phim-le' || type === 'phim-bo' || type === 'hoat-hinh' || type === 'tv-shows' ? type : '',
+      type:
+        type === 'phim-le' || type === 'phim-bo' || type === 'hoat-hinh' || type === 'tv-shows'
+          ? type
+          : isSingleOnlyType || isBlockbusterType
+          ? 'phim-le'
+          : '',
       category: type,
       page,
       limit: 20,
@@ -1861,12 +1894,27 @@ export async function getMoviesByType(type: string, page: number = 1): Promise<M
     }),
   ]);
 
-  const filterByAudioIfNeeded = (list: MovieItem[]): MovieItem[] => {
+  const isMovieSingle = (m: MovieItem): boolean => {
+    const t = String(m.type || '').toLowerCase();
+    if (t === 'single' || t === 'movie') return true;
+    if (t === 'series' || t === 'tvshows') return false;
+    const ep = String(m.episode_current || '').toLowerCase();
+    return ep.includes('full') || ep === 'hd' || ep === '';
+  };
+
+  const filterByTypeRules = (list: MovieItem[]): MovieItem[] => {
+    if (type === 'phim-le-thuyet-minh') {
+      return list.filter((m) => isMovieSingle(m) && getMovieAudioType(m) === 'thuyet-minh');
+    }
     if (type === 'phim-thuyet-minh' || type === 'phim-long-tieng') {
       return list.filter((m) => getMovieAudioType(m) === 'thuyet-minh');
     }
     if (type === 'phim-vietsub') {
       return list.filter((m) => getMovieAudioType(m) === 'vietsub');
+    }
+    if (isTheaterType) {
+      const theaterOnly = list.filter((m) => m.chieurap || (isMovieSingle(m) && (Number(m.year) || 0) >= 2023));
+      return theaterOnly.length > 0 ? theaterOnly : list.filter(isMovieSingle);
     }
     return list;
   };
@@ -1875,40 +1923,47 @@ export async function getMoviesByType(type: string, page: number = 1): Promise<M
 
   if (film4kRes.items.length > 0) {
     const f4kItems =
-      type === 'phim-vietsub' ? filterByAudioIfNeeded(filterSafeMovies(film4kRes.items)) : filterSafeMovies(film4kRes.items);
+      type === 'phim-vietsub' || type === 'phim-le-thuyet-minh' || isTheaterType
+        ? filterByTypeRules(filterSafeMovies(film4kRes.items))
+        : filterSafeMovies(film4kRes.items);
     if (f4kItems.length > 0) {
       batches.push({ source: 'film4k', items: f4kItems });
     }
   }
   if (auraflixItems.length > 0) {
-    const afItems = filterByAudioIfNeeded(filterSafeMovies(auraflixItems));
+    const afItems = filterByTypeRules(filterSafeMovies(auraflixItems));
     if (afItems.length > 0) {
       batches.push({ source: 'auraflix', items: afItems });
     }
   }
   if (hieugaphimRes.items.length > 0) {
-    const hgItems = filterByAudioIfNeeded(filterSafeMovies(hieugaphimRes.items));
+    const hgItems = filterByTypeRules(filterSafeMovies(hieugaphimRes.items));
     if (hgItems.length > 0) {
       batches.push({ source: 'hieugaphim', items: hgItems });
     }
   }
   if (Array.isArray(nguoncData?.items) && nguoncData.items.length > 0) {
-    const items = filterByAudioIfNeeded(filterSafeMovies(nguoncData.items.map(normalizeNguonCItem)));
+    const items = filterByTypeRules(filterSafeMovies(nguoncData.items.map(normalizeNguonCItem)));
     if (items.length > 0) batches.push({ source: 'nguonc', items });
   }
   if (Array.isArray(vsmovData?.items) && vsmovData.items.length > 0) {
-    const items = filterByAudioIfNeeded(filterSafeMovies(vsmovData.items.map(normalizeVsmovItem)));
+    const rawVsmov = filterSafeMovies(vsmovData.items.map(normalizeVsmovItem));
+    const items = isTheaterType
+      ? rawVsmov.map((m) => ({ ...m, chieurap: true }))
+      : filterByTypeRules(rawVsmov);
     if (items.length > 0) batches.push({ source: 'vsmov', items });
   }
   if (Array.isArray(phimhayData?.result?.items) && phimhayData.result.items.length > 0) {
-    const items = filterByAudioIfNeeded(filterSafeMovies(phimhayData.result.items.map(normalizePhimHayItem)));
+    const items = filterByTypeRules(filterSafeMovies(phimhayData.result.items.map(normalizePhimHayItem)));
     if (items.length > 0) batches.push({ source: 'phimhayvip', items });
   }
   if (Array.isArray(kkData?.data?.items) && kkData.data.items.length > 0) {
     let items = filterSafeMovies(kkData.data.items.map(normalizeKKItem));
-    if (type === 'phim-vietsub') {
-      const subOnly = items.filter((m) => getMovieAudioType(m) === 'vietsub');
-      if (subOnly.length > 0) items = subOnly;
+    if (isTheaterType) {
+      items = items.map((m) => ({ ...m, chieurap: true }));
+    } else if (type === 'phim-vietsub' || type === 'phim-le-thuyet-minh') {
+      const filtered = filterByTypeRules(items);
+      if (filtered.length > 0) items = filtered;
     }
     batches.push({ source: 'kkphim', items });
   }

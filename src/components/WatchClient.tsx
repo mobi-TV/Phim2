@@ -196,6 +196,7 @@ export default function WatchClient({
   const [aiDubTrack, setAiDubTrack] = useState<HieuGaAiDubTrack | null>(null);
   const [aiDubLookupStatus, setAiDubLookupStatus] = useState<'idle' | 'loading' | 'studio' | 'tts-fallback'>('idle');
   const [subStatus, setSubStatus] = useState<'idle' | 'loading' | 'ok' | 'empty'>('idle');
+  const [subDeepLoading, setSubDeepLoading] = useState(false);
   const [subTracks, setSubTracks] = useState<HarvestedSubTrack[]>([]);
   const [selectedViSubId, setSelectedViSubId] = useState<string>('');
   const [selectedEnSubId, setSelectedEnSubId] = useState<string>('');
@@ -209,6 +210,7 @@ export default function WatchClient({
   const [livePlaybackSec, setLivePlaybackSec] = useState<number>(0);
   const lastUiClockTickRef = useRef<number>(0);
   const harvestSeqRef = useRef<number>(0);
+  const harvestAbortRef = useRef<AbortController | null>(null);
   const autoPickedDurationForEpRef = useRef<string>('');
 
   // Hydrate YouTube caption preferences from localStorage on client
@@ -308,6 +310,10 @@ export default function WatchClient({
   const rawM3u8Url = currentEpisode?.link_m3u8 || '';
   const isLazyPhimHd = activeSource === 'phimhd' && rawM3u8Url.startsWith('phimhd://');
   const m3u8Url = isLazyPhimHd ? '' : rawM3u8Url;
+  const m3u8UrlRef = useRef<string>(m3u8Url);
+  useEffect(() => {
+    m3u8UrlRef.current = m3u8Url;
+  }, [m3u8Url]);
   const isKkPhimCdn = /kkphimplayer|phimimg\.com|phimapi\.com/i.test(m3u8Url);
   const embedUrl =
     currentEpisode?.link_embed ||
@@ -503,93 +509,186 @@ export default function WatchClient({
     }
   }, [movie.slug, movie.origin_name, movie.name, movie.year]);
 
-  // Multi-source Bilingual (VI + EN) subtitle harvester with strict per-episode verification & race guard
+  // 2-Thread Progressive Multi-source Bilingual (VI + EN) subtitle harvester:
+  // Thread 1 (mode=fast): Film4K, HieuGaPhim, HLS Embedded, VipTorrent, OpenSubtitles -> displays in ~1.5-3s
+  // Thread 2 (mode=deep): YTS-Subs, YIFYSubtitles, SubtitleCat, Subf2m, Gestdown, VNStream -> merges seamlessly
   const harvestSubtitles = useCallback(async () => {
+    if (harvestAbortRef.current) {
+      harvestAbortRef.current.abort();
+    }
+    const controller = new AbortController();
+    harvestAbortRef.current = controller;
+
     const seq = ++harvestSeqRef.current;
     setSubStatus('loading');
-    try {
-      const { season, episode } = detectedSeasonEpRef.current;
-      const params = new URLSearchParams({
-        slug: movie.slug,
-        type: inferredMediaType,
-        episode: String(episode),
+    setSubDeepLoading(true);
+
+    const { season, episode } = detectedSeasonEpRef.current;
+    const baseParams = new URLSearchParams({
+      slug: movie.slug,
+      type: inferredMediaType,
+      episode: String(episode),
+    });
+    if (movie.name) baseParams.set('title', movie.name);
+    if (movie.origin_name) baseParams.set('originName', movie.origin_name);
+    if (movie.year) baseParams.set('year', String(movie.year));
+    if (movie.imdbId) baseParams.set('imdbId', movie.imdbId);
+    if (movie.tmdbId) baseParams.set('tmdbId', movie.tmdbId);
+    if (currentEpNameRef.current) baseParams.set('episodeName', currentEpNameRef.current);
+    if (inferredMediaType === 'series') {
+      baseParams.set('season', String(season));
+    }
+    const currentStream = m3u8UrlRef.current;
+    if (currentStream && /^https?:\/\//i.test(currentStream) && currentStream.toLowerCase().includes('.m3u8')) {
+      baseParams.set('streamUrl', currentStream);
+    }
+
+    const mergeAndSortTracks = (
+      existing: HarvestedSubTrack[],
+      incoming: HarvestedSubTrack[]
+    ): HarvestedSubTrack[] => {
+      const seen = new Set<string>();
+      const combined: HarvestedSubTrack[] = [];
+      for (const track of [...existing, ...incoming]) {
+        const sourceFamily = String(track.source || 'sub')
+          .replace(/\s*#\d+$/, '')
+          .trim()
+          .toLowerCase();
+        const isVi = track.lang === 'vi' || track.verifiedVietnamese;
+        const cueBucket = Math.round((track.cueCount || 0) / 8);
+        const sampleNorm = String(track.sampleLine || '').toLowerCase().slice(0, 32);
+        const fp = `${sourceFamily}:${isVi ? 'vi' : 'en'}:${cueBucket}:${sampleNorm}`;
+        if (seen.has(fp)) continue;
+        seen.add(fp);
+        combined.push(track);
+      }
+
+      const sortBucket = (a: HarvestedSubTrack, b: HarvestedSubTrack) => {
+        if (Boolean(a.episodeVerified) !== Boolean(b.episodeVerified)) {
+          return a.episodeVerified ? -1 : 1;
+        }
+        return (b.matchScore || 0) - (a.matchScore || 0);
+      };
+
+      const viList = combined
+        .filter((t) => t.lang === 'vi' || t.verifiedVietnamese)
+        .sort(sortBucket)
+        .slice(0, 22);
+      const enList = combined
+        .filter((t) => t.lang === 'en' && !t.verifiedVietnamese)
+        .sort(sortBucket)
+        .slice(0, 12);
+      return [...viList, ...enList];
+    };
+
+    const fetchThread = async (
+      mode: 'fast' | 'deep',
+      timeoutMs: number
+    ): Promise<HarvestedSubTrack[]> => {
+      const reqController = new AbortController();
+      const onParentAbort = () => reqController.abort();
+      controller.signal.addEventListener('abort', onParentAbort, { once: true });
+      const timerId = setTimeout(() => reqController.abort(), timeoutMs);
+      try {
+        const params = new URLSearchParams(baseParams);
+        params.set('mode', mode);
+        const res = await fetch(`/api/subtitles/harvest?${params.toString()}`, {
+          signal: reqController.signal,
+        });
+        if (!res.ok) return [];
+        const data = await res.json();
+        return Array.isArray(data?.candidates) ? (data.candidates as HarvestedSubTrack[]) : [];
+      } catch {
+        return [];
+      } finally {
+        clearTimeout(timerId);
+        controller.signal.removeEventListener('abort', onParentAbort);
+      }
+    };
+
+    let accumulated: HarvestedSubTrack[] = [];
+
+    const applyIncoming = (incoming: HarvestedSubTrack[]) => {
+      if (seq !== harvestSeqRef.current || controller.signal.aborted) return;
+      if (incoming.length === 0) return;
+      accumulated = mergeAndSortTracks(accumulated, incoming);
+      const bestVi = accumulated.find((t) => t.lang === 'vi' || t.verifiedVietnamese) || null;
+      const bestEn = accumulated.find((t) => t.lang === 'en' && !t.verifiedVietnamese) || null;
+      setSubTracks(accumulated);
+      setSelectedViSubId((prev) =>
+        prev && accumulated.some((t) => t.id === prev) ? prev : bestVi?.id || ''
+      );
+      setSelectedEnSubId((prev) =>
+        prev && accumulated.some((t) => t.id === prev) ? prev : bestEn?.id || ''
+      );
+      setSubStatus('ok');
+    };
+
+    const fastTask = fetchThread('fast', 9500).then(applyIncoming);
+    const deepTask = fetchThread('deep', 12500)
+      .then(applyIncoming)
+      .finally(() => {
+        if (seq === harvestSeqRef.current) {
+          setSubDeepLoading(false);
+        }
       });
-      if (movie.name) params.set('title', movie.name);
-      if (movie.origin_name) params.set('originName', movie.origin_name);
-      if (movie.year) params.set('year', String(movie.year));
-      if (currentEpNameRef.current) params.set('episodeName', currentEpNameRef.current);
-      if (inferredMediaType === 'series') {
-        params.set('season', String(season));
-      }
 
-      const res = await fetch(`/api/subtitles/harvest?${params.toString()}`);
-      const data = await res.json();
-      if (seq !== harvestSeqRef.current) return;
+    await Promise.allSettled([fastTask, deepTask]);
 
-      if (data?.ok && Array.isArray(data.candidates) && data.candidates.length > 0) {
-        const list: HarvestedSubTrack[] = data.candidates;
-        const bestVi = list.find((t) => t.lang === 'vi' || t.verifiedVietnamese) || null;
-        const bestEn = list.find((t) => t.lang === 'en' && !t.verifiedVietnamese) || null;
-        setSubTracks(list);
-        setSelectedViSubId(bestVi?.id || '');
-        setSelectedEnSubId(bestEn?.id || '');
-        setSubStatus('ok');
-      } else {
-        setSubTracks([]);
-        setSelectedViSubId('');
-        setSelectedEnSubId('');
-        setSubStatus('empty');
-      }
-    } catch {
-      if (seq !== harvestSeqRef.current) return;
+    if (seq !== harvestSeqRef.current || controller.signal.aborted) return;
+    setSubDeepLoading(false);
+    if (accumulated.length === 0) {
       setSubTracks([]);
       setSelectedViSubId('');
       setSelectedEnSubId('');
       setSubStatus('empty');
     }
-  }, [movie.slug, movie.name, movie.origin_name, movie.year, inferredMediaType]);
+  }, [movie.slug, movie.name, movie.origin_name, movie.year, movie.imdbId, movie.tmdbId, inferredMediaType]);
 
-  // Auto-harvest bilingual subtitles on initial load & episode switch (clearing stale episode cues immediately)
-  const lastFetchedEpForSubRef = useRef<string>('');
-  const lastFetchedEpForAiRef = useRef<string>('');
-
+  // Auto-harvest bilingual subtitles on initial load & episode switch.
+  // Isolated from showSubtitles/aiDubEnabled and using clean timer/AbortController cleanup (no ref lockout)
+  // so React Strict Mode remounts or caption-setting hydration NEVER cancel harvesting permanently.
   useEffect(() => {
-    const epKey = `${movie.slug}::${selectedEpSlug}::S${detectedSeasonEp.season}E${detectedSeasonEp.episode}`;
-    if (lastFetchedEpForSubRef.current !== epKey) {
-      // Immediately clear previous episode's cues so episode N-1 text NEVER flashes on episode N
-      setSubTracks([]);
-      setSelectedViSubId('');
-      setSelectedEnSubId('');
-      setActiveCuePreview('');
-      setSubStatus('idle');
-    }
+    setSubTracks([]);
+    setSelectedViSubId('');
+    setSelectedEnSubId('');
+    setActiveCuePreview('');
+    setSubStatus('loading');
+    setSubDeepLoading(true);
 
-    let timer: ReturnType<typeof setTimeout> | null = null;
-    if (lastFetchedEpForSubRef.current !== epKey) {
-      lastFetchedEpForSubRef.current = epKey;
-      // Always populate the "Phụ đề" scraped-links box per episode (yield longer when CC/AI dub are off so HLS starts first)
-      const yieldMs = showSubtitles || aiDubEnabled ? 350 : 1100;
-      timer = setTimeout(() => {
-        void harvestSubtitles();
-      }, yieldMs);
-    }
-
-    if (aiDubEnabled && lastFetchedEpForAiRef.current !== epKey) {
-      lastFetchedEpForAiRef.current = epKey;
-      void fetchHieuGaAiDubbing();
-    }
+    const timer = setTimeout(() => {
+      void harvestSubtitles();
+    }, 250);
 
     return () => {
-      if (timer) clearTimeout(timer);
+      clearTimeout(timer);
+      if (harvestAbortRef.current) {
+        harvestAbortRef.current.abort();
+        harvestAbortRef.current = null;
+      }
     };
   }, [
     movie.slug,
     selectedEpSlug,
     detectedSeasonEp.season,
     detectedSeasonEp.episode,
-    showSubtitles,
-    aiDubEnabled,
     harvestSubtitles,
+  ]);
+
+  const lastFetchedEpForAiRef = useRef<string>('');
+  useEffect(() => {
+    if (!aiDubEnabled) return;
+    const epKey = `${movie.slug}::${selectedEpSlug}::S${detectedSeasonEp.season}E${detectedSeasonEp.episode}`;
+    if (lastFetchedEpForAiRef.current !== epKey) {
+      lastFetchedEpForAiRef.current = epKey;
+      void fetchHieuGaAiDubbing();
+    }
+  }, [
+    aiDubEnabled,
+    movie.slug,
+    selectedEpSlug,
+    detectedSeasonEp.season,
+    detectedSeasonEp.episode,
     fetchHieuGaAiDubbing,
   ]);
 
@@ -658,7 +757,6 @@ export default function WatchClient({
       lastFetchedEpForAiRef.current = epKey;
       void fetchHieuGaAiDubbing();
       if (subStatus === 'idle' || subStatus === 'empty') {
-        lastFetchedEpForSubRef.current = epKey;
         void harvestSubtitles();
       }
     }
@@ -670,7 +768,6 @@ export default function WatchClient({
       handleCaptionSettingsChange({ ...captionSettings, mode: restoredMode });
       setShowAiDubPanel(true);
       if (subStatus === 'idle' || subStatus === 'empty') {
-        lastFetchedEpForSubRef.current = `${movie.slug}::${selectedEpSlug}::S${detectedSeasonEp.season}E${detectedSeasonEp.episode}`;
         void harvestSubtitles();
       }
     } else {
@@ -2701,11 +2798,26 @@ export default function WatchClient({
                   <span>Phụ đề</span>
                 </span>
                 <span style={{ display: 'inline-flex', alignItems: 'center', gap: '8px', fontSize: '0.7rem', opacity: 0.9 }}>
-                  <span>{subTracks.length} link</span>
+                  {subTracks.length > 0 && subDeepLoading && (
+                    <span style={{ display: 'inline-flex', alignItems: 'center', gap: '4px', color: '#c4b5fd', fontSize: '0.66rem' }}>
+                      <i className="fas fa-spinner fa-spin"></i>
+                      <span>Đang quét thêm...</span>
+                    </span>
+                  )}
+                  <span>
+                    {subTracks.length} link
+                    {subTracks.length > 0
+                      ? ` · ${
+                          new Set(
+                            subTracks.map((t) => String(t.source || '').replace(/\s*#\d+$/, '').trim())
+                          ).size
+                        } nguồn`
+                      : ''}
+                  </span>
                   <button
                     type="button"
                     onClick={() => void harvestSubtitles()}
-                    disabled={subStatus === 'loading'}
+                    disabled={subStatus === 'loading' || subDeepLoading}
                     title="Quét lại toàn bộ nguồn phụ đề"
                     style={{
                       background: 'rgba(192, 132, 252, 0.14)',
@@ -2715,16 +2827,16 @@ export default function WatchClient({
                       padding: '1px 6px',
                       fontSize: '0.66rem',
                       fontWeight: 700,
-                      cursor: subStatus === 'loading' ? 'wait' : 'pointer',
+                      cursor: subStatus === 'loading' || subDeepLoading ? 'wait' : 'pointer',
                     }}
                   >
-                    <i className={`fas ${subStatus === 'loading' ? 'fa-spinner fa-spin' : 'fa-rotate-right'}`}></i>
+                    <i className={`fas ${subStatus === 'loading' || subDeepLoading ? 'fa-spinner fa-spin' : 'fa-rotate-right'}`}></i>
                   </button>
                 </span>
               </div>
 
               {subTracks.length > 0 ? (
-                <div style={{ display: 'flex', flexWrap: 'wrap', gap: '6px', maxHeight: '210px', overflowY: 'auto' }}>
+                <div style={{ display: 'flex', flexWrap: 'wrap', gap: '6px', maxHeight: '300px', overflowY: 'auto', paddingRight: '2px' }}>
                   {subTracks.map((track) => {
                     const isVi = track.lang === 'vi' || track.verifiedVietnamese;
                     const isPicked =
@@ -2815,7 +2927,7 @@ export default function WatchClient({
               ) : subStatus === 'loading' || subStatus === 'idle' ? (
                 <div style={{ fontSize: '0.74rem', color: '#c4b5fd', display: 'flex', alignItems: 'center', gap: '6px' }}>
                   <i className="fas fa-spinner fa-spin"></i>
-                  <span>Đang cào toàn bộ link phụ đề (Film4K, OpenSubtitles, YTS, VNStream)...</span>
+                  <span>Đang cào phụ đề đa luồng (Film4K, HieuGaPhim, VipTorrent, OpenSubtitles, YTS, YIFY, SubtitleCat)...</span>
                 </div>
               ) : (
                 <div style={{ fontSize: '0.74rem', color: '#a1a1aa' }}>
