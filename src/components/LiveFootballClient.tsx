@@ -2,6 +2,7 @@
 
 import React, { useState, useMemo, useEffect, useCallback, useRef } from 'react';
 import Link from 'next/link';
+import dynamic from 'next/dynamic';
 import VideoPlayer, { PlayerEngine } from '@/components/VideoPlayer';
 import type {
   CommentatorChannel,
@@ -9,6 +10,16 @@ import type {
   LiveFootballPayload,
   LiveMatchStream,
 } from '@/lib/liveFootball';
+
+const FlvLivePlayer = dynamic(() => import('@/components/FlvLivePlayer'), {
+  ssr: false,
+  loading: () => (
+    <div className="lf-player__fallback">
+      <i className="fas fa-circle-notch fa-spin" style={{ color: '#38d9f5', fontSize: '1.6rem', marginBottom: 10 }} />
+      <p style={{ fontSize: '0.84rem', color: '#94a3b8' }}>Đang khởi tạo trình phát trực tiếp FLV...</p>
+    </div>
+  ),
+});
 
 interface LiveFootballClientProps {
   initialData: LiveFootballPayload;
@@ -85,7 +96,7 @@ function TeamCrest({ logo, name }: { logo: string; name: string }) {
 }
 
 function buildStreamPlaybackUrl(stream: LiveMatchStream, useProxy: boolean): string {
-  if (!useProxy || stream.protocol === 'flv') return stream.url;
+  if (!useProxy) return stream.url;
   const params = new URLSearchParams();
   params.set('url', stream.url);
   if (stream.referer) params.set('ref', stream.referer);
@@ -103,7 +114,6 @@ export default function LiveFootballClient({ initialData }: LiveFootballClientPr
   const [activePlayback, setActivePlayback] = useState<ActivePlayback | null>(null);
   const [useProxyMode, setUseProxyMode] = useState<boolean>(true);
   const [playerEngine, setPlayerEngine] = useState<PlayerEngine>('hls-cinema');
-  const [copiedUrl, setCopiedUrl] = useState(false);
   const [probingBestStream, setProbingBestStream] = useState(false);
   const [visibleRows, setVisibleRows] = useState<number>(3);
   const [colsPerRow, setColsPerRow] = useState<number>(4);
@@ -302,7 +312,6 @@ export default function LiveFootballClient({ initialData }: LiveFootballClientPr
 
     setUseProxyMode(true);
     setPlayerEngine('hls-cinema');
-    setCopiedUrl(false);
 
     setActivePlayback({
       kind: 'match',
@@ -342,12 +351,11 @@ export default function LiveFootballClient({ initialData }: LiveFootballClientPr
       protocol: channel.protocol,
       url: channel.streamUrl,
       userAgent: channel.userAgent,
-      needsProxy: channel.protocol === 'hls',
+      needsProxy: true,
     };
 
-    setUseProxyMode(channel.protocol === 'hls');
+    setUseProxyMode(true);
     setPlayerEngine('hls-cinema');
-    setCopiedUrl(false);
     setActivePlayback({
       kind: 'channel',
       title: channel.name,
@@ -363,6 +371,14 @@ export default function LiveFootballClient({ initialData }: LiveFootballClientPr
       playerSectionRef.current?.scrollIntoView({ behavior: 'smooth', block: 'start' });
     }, 50);
   };
+
+  const switchToNextStream = useCallback(() => {
+    setActivePlayback((prev) => {
+      if (!prev || prev.streams.length <= 1) return prev;
+      const nextIdx = (prev.activeStreamIdx + 1) % prev.streams.length;
+      return { ...prev, activeStreamIdx: nextIdx };
+    });
+  }, []);
 
   const switchToNextHlsStream = useCallback(() => {
     setActivePlayback((prev) => {
@@ -381,20 +397,10 @@ export default function LiveFootballClient({ initialData }: LiveFootballClientPr
     ? activePlayback.streams[activePlayback.activeStreamIdx] || activePlayback.streams[0] || null
     : null;
 
-  const playbackM3u8Url = useMemo(() => {
-    if (!currentStream || currentStream.protocol !== 'hls') return '';
+  const playbackStreamUrl = useMemo(() => {
+    if (!currentStream) return '';
     return buildStreamPlaybackUrl(currentStream, useProxyMode);
   }, [currentStream, useProxyMode]);
-
-  const handleCopyStreamLink = async (url: string) => {
-    try {
-      await navigator.clipboard.writeText(url);
-      setCopiedUrl(true);
-      setTimeout(() => setCopiedUrl(false), 2000);
-    } catch {
-      // ignore clipboard errors
-    }
-  };
 
   return (
     <main className="lf-page">
@@ -576,7 +582,7 @@ export default function LiveFootballClient({ initialData }: LiveFootballClientPr
               </div>
 
               <div className="lf-player__actions">
-                {currentStream && currentStream.protocol === 'hls' && (
+                {currentStream && (
                   <button
                     type="button"
                     onClick={() => setUseProxyMode((v) => !v)}
@@ -591,10 +597,10 @@ export default function LiveFootballClient({ initialData }: LiveFootballClientPr
                   </button>
                 )}
 
-                {activePlayback.streams.filter((s) => s.protocol === 'hls').length > 1 && (
+                {activePlayback.streams.length > 1 && (
                   <button
                     type="button"
-                    onClick={switchToNextHlsStream}
+                    onClick={switchToNextStream}
                     className="lf-tool-btn"
                     title="Đổi nhanh sang luồng BLV dự phòng khác"
                   >
@@ -628,45 +634,28 @@ export default function LiveFootballClient({ initialData }: LiveFootballClientPr
               {currentStream && currentStream.protocol === 'hls' ? (
                 <VideoPlayer
                   key={`${currentStream.id}-${useProxyMode ? 'proxy' : 'direct'}-${playerEngine}`}
-                  m3u8Url={playbackM3u8Url}
+                  m3u8Url={playbackStreamUrl}
                   engine={playerEngine}
                   movieTitle={activePlayback.title}
                   episodeName={currentStream.name}
                   stripHlsAds={false}
                   onRequestEngineChange={(next) => setPlayerEngine(next)}
-                  onRequestSwitchSource={switchToNextHlsStream}
+                  onRequestSwitchSource={switchToNextStream}
                 />
               ) : currentStream && currentStream.protocol === 'flv' ? (
-                <div className="lf-player__fallback">
-                  <div className="lf-player__fallback-icon">
-                    <i className="fas fa-tower-broadcast" />
-                  </div>
-                  <h3 style={{ fontSize: '1rem', fontWeight: 700, marginBottom: 6 }}>
-                    Luồng phát định dạng FLV ({currentStream.name})
-                  </h3>
-                  <p style={{ fontSize: '0.8rem', color: '#94a3b8', maxWidth: 440, marginBottom: 16 }}>
-                    Trình duyệt web phát mượt nhất với luồng HLS (.m3u8). Bạn có thể chọn một luồng HLS bên dưới hoặc sao chép link FLV này mở bằng VLC.
-                  </p>
-                  <div style={{ display: 'flex', gap: 10, flexWrap: 'wrap', justifyContent: 'center' }}>
-                    <button
-                      type="button"
-                      onClick={() => void handleCopyStreamLink(currentStream.url)}
-                      className="lf-sort-btn active"
-                    >
-                      <i className={`fas ${copiedUrl ? 'fa-check' : 'fa-copy'}`} />
-                      {copiedUrl ? 'Đã sao chép link FLV' : 'Sao chép link FLV'}
-                    </button>
-                    {activePlayback.streams.some((s) => s.protocol === 'hls') && (
-                      <button
-                        type="button"
-                        onClick={switchToNextHlsStream}
-                        className="lf-tool-btn"
-                      >
-                        Chuyển sang luồng HLS
-                      </button>
-                    )}
-                  </div>
-                </div>
+                <FlvLivePlayer
+                  key={`${currentStream.id}-${useProxyMode ? 'proxy' : 'direct'}`}
+                  streamUrl={playbackStreamUrl}
+                  rawStreamUrl={currentStream.url}
+                  title={activePlayback.title}
+                  subtitle={currentStream.name}
+                  useProxy={useProxyMode}
+                  hasAlternativeStream={activePlayback.streams.length > 1}
+                  hasHlsAlternative={activePlayback.streams.some((s) => s.protocol === 'hls')}
+                  onToggleProxy={() => setUseProxyMode((v) => !v)}
+                  onRequestSwitchSource={switchToNextStream}
+                  onRequestSwitchHls={switchToNextHlsStream}
+                />
               ) : (
                 <div className="lf-player__fallback">
                   <div className="lf-player__fallback-icon">
@@ -700,16 +689,22 @@ export default function LiveFootballClient({ initialData }: LiveFootballClientPr
                     Chọn luồng phát / BLV ({activePlayback.streams.length} link)
                   </span>
                   <div className="lf-engines">
-                    {(['hls-cinema', 'exo', 'artplayer'] as PlayerEngine[]).map((eng) => (
-                      <button
-                        key={eng}
-                        type="button"
-                        onClick={() => setPlayerEngine(eng)}
-                        className={`lf-engine-btn ${playerEngine === eng ? 'active' : ''}`}
-                      >
-                        {eng === 'hls-cinema' ? 'HLS' : eng === 'exo' ? 'Exo' : 'Art'}
-                      </button>
-                    ))}
+                    {currentStream?.protocol === 'flv' ? (
+                      <span className="lf-engine-btn active" style={{ cursor: 'default' }}>
+                        FLV Live (MSE)
+                      </span>
+                    ) : (
+                      (['hls-cinema', 'exo', 'artplayer'] as PlayerEngine[]).map((eng) => (
+                        <button
+                          key={eng}
+                          type="button"
+                          onClick={() => setPlayerEngine(eng)}
+                          className={`lf-engine-btn ${playerEngine === eng ? 'active' : ''}`}
+                        >
+                          {eng === 'hls-cinema' ? 'HLS' : eng === 'exo' ? 'Exo' : 'Art'}
+                        </button>
+                      ))
+                    )}
                   </div>
                 </div>
 
@@ -721,7 +716,6 @@ export default function LiveFootballClient({ initialData }: LiveFootballClientPr
                         key={`${st.id}-${idx}`}
                         type="button"
                         onClick={() => {
-                          setCopiedUrl(false);
                           setActivePlayback((prev) =>
                             prev ? { ...prev, activeStreamIdx: idx } : null
                           );

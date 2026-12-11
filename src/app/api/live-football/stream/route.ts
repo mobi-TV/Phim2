@@ -112,10 +112,11 @@ export async function GET(request: NextRequest) {
     }
 
     const controller = new AbortController();
+    const isRequestedFlv = parsedTarget.pathname.toLowerCase().includes('.flv');
     const timer = setTimeout(() => {
       timedOut = true;
       controller.abort();
-    }, 8500);
+    }, isRequestedFlv ? 12000 : 8500);
 
     const onClientAbort = () => controller.abort();
     if (request.signal.aborted) {
@@ -132,12 +133,17 @@ export async function GET(request: NextRequest) {
         signal: controller.signal,
         headers: upstreamHeaders,
       });
-    } finally {
+    } catch (err) {
       clearTimeout(timer);
       request.signal.removeEventListener('abort', onClientAbort);
+      throw err;
     }
 
+    // Headers received — clear connection timeout so live streams stay open continuously
+    clearTimeout(timer);
+
     if (!upstream.ok) {
+      request.signal.removeEventListener('abort', onClientAbort);
       return NextResponse.json(
         { error: `Upstream returned ${upstream.status}` },
         { status: upstream.status === 404 ? 404 : 502 }
@@ -155,27 +161,81 @@ export async function GET(request: NextRequest) {
       parsedTarget.pathname.toLowerCase().endsWith('.m3u8');
 
     if (isPlaylist) {
-      const text = await upstream.text();
-      if (text.includes('#EXTM3U')) {
-        const rewritten = rewriteHlsPlaylist(text, finalUrl, safeRef, safeUa);
-        return new NextResponse(rewritten, {
-          status: 200,
-          headers: {
-            'Content-Type': 'application/vnd.apple.mpegurl; charset=utf-8',
-            'Cache-Control': 'no-store',
-          },
-        });
+      try {
+        const text = await upstream.text();
+        if (text.includes('#EXTM3U')) {
+          const rewritten = rewriteHlsPlaylist(text, finalUrl, safeRef, safeUa);
+          return new NextResponse(rewritten, {
+            status: 200,
+            headers: {
+              'Content-Type': 'application/vnd.apple.mpegurl; charset=utf-8',
+              'Cache-Control': 'no-store',
+            },
+          });
+        }
+      } finally {
+        request.signal.removeEventListener('abort', onClientAbort);
       }
     }
 
-    const body = await upstream.arrayBuffer();
-    return new NextResponse(body, {
-      status: 200,
-      headers: {
-        'Content-Type': upstream.headers.get('content-type') || 'video/mp2t',
-        'Cache-Control': 'public, max-age=10',
-      },
-    });
+    const isFlvStream =
+      isRequestedFlv ||
+      contentType.includes('flv') ||
+      finalUrl.toLowerCase().includes('.flv');
+
+    if (isFlvStream && upstream.body) {
+      const reader = upstream.body.getReader();
+      const passthrough = new ReadableStream<Uint8Array>({
+        async pull(streamController) {
+          try {
+            const { done, value } = await reader.read();
+            if (done) {
+              request.signal.removeEventListener('abort', onClientAbort);
+              streamController.close();
+              return;
+            }
+            if (value) {
+              streamController.enqueue(value);
+            }
+          } catch {
+            request.signal.removeEventListener('abort', onClientAbort);
+            try {
+              streamController.close();
+            } catch {
+              // stream already closed
+            }
+          }
+        },
+        cancel() {
+          request.signal.removeEventListener('abort', onClientAbort);
+          controller.abort();
+          reader.cancel().catch(() => {});
+        },
+      });
+
+      return new Response(passthrough, {
+        status: 200,
+        headers: {
+          'Content-Type': contentType.includes('flv') ? contentType : 'video/x-flv',
+          'Cache-Control': 'no-store, no-transform',
+          'X-Accel-Buffering': 'no',
+          'Access-Control-Allow-Origin': '*',
+        },
+      });
+    }
+
+    try {
+      const body = await upstream.arrayBuffer();
+      return new NextResponse(body, {
+        status: 200,
+        headers: {
+          'Content-Type': upstream.headers.get('content-type') || 'video/mp2t',
+          'Cache-Control': 'public, max-age=10',
+        },
+      });
+    } finally {
+      request.signal.removeEventListener('abort', onClientAbort);
+    }
   } catch (error) {
     const errName = error instanceof Error ? error.name : '';
     if (errName === 'AbortError' || timedOut || request.signal.aborted) {

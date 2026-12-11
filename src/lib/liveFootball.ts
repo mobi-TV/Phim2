@@ -825,10 +825,9 @@ function inferLeagueFromMatchNames(home: string, away: string, channelGroup: str
   return { name: channelGroup || 'Bóng Đá Trực Tiếp', priority: 52 };
 }
 
-function matchNeedsProxy(streamUrl: string, referer?: string): boolean {
+function matchNeedsProxy(_streamUrl: string, referer?: string): boolean {
   if (referer) return true;
-  if (streamUrl.toLowerCase().includes('.flv')) return false;
-  // Most third-party live M3U8 CDNs enforce Referer or omit CORS headers
+  // Most third-party live M3U8 and HTTP-FLV CDNs enforce Referer or omit CORS headers
   return true;
 }
 
