@@ -94,6 +94,7 @@ const SOURCE_CONFIG: { id: SourceType; label: string; desc: string }[] = [
   { id: 'hieugaphim', label: 'HieuGaPhim', desc: 'CloudBeta VIP • LoadVid • HLS' },
   { id: 'film4k', label: 'Film4K', desc: '4K / 1080p • Thuyết Minh & Vietsub' },
   { id: 'phimhayvip', label: 'PhimHay VIP', desc: 'Vietsub / Thuyết minh / Lồng tiếng' },
+  { id: 'auraflix', label: 'AuraFlix VIP', desc: 'ViCDN HLS • AuraFlix CMS • FHD' },
   { id: 'phimhd', label: 'PhimHD', desc: 'Stremio Addon • HLS' },
   { id: 'nguonc', label: 'NguonC', desc: 'Kho phim tổng hợp' },
 ];
@@ -563,15 +564,14 @@ export default function WatchClient({
       setSubStatus('idle');
     }
 
-    if (!showSubtitles && !aiDubEnabled) return;
-
     let timer: ReturnType<typeof setTimeout> | null = null;
     if (lastFetchedEpForSubRef.current !== epKey) {
       lastFetchedEpForSubRef.current = epKey;
-      // Yield 350ms so HLS manifest & first video frames always get priority
+      // Always populate the "Phụ đề" scraped-links box per episode (yield longer when CC/AI dub are off so HLS starts first)
+      const yieldMs = showSubtitles || aiDubEnabled ? 350 : 1100;
       timer = setTimeout(() => {
         void harvestSubtitles();
-      }, 350);
+      }, yieldMs);
     }
 
     if (aiDubEnabled && lastFetchedEpForAiRef.current !== epKey) {
@@ -757,6 +757,19 @@ export default function WatchClient({
       );
 
       const startTime = Date.now();
+      const resolvedTmdbId = String(movie.tmdbId || (movie as any)?.tmdb?.id || '').trim();
+      const resolvedImdbId = String(movie.imdbId || (movie as any)?.imdb?.id || '').trim().toLowerCase();
+      const epNum = selectedEpSlugRef.current.replace(/\D/g, '');
+      const matchOpts = {
+        title: movie.name || undefined,
+        originName: movie.origin_name || undefined,
+        year: movie.year || undefined,
+        mediaType: inferredMediaType,
+        episode: epNum || undefined,
+        tmdbId: /^\d{1,10}$/.test(resolvedTmdbId) ? resolvedTmdbId : undefined,
+        imdbId: /^tt\d{4,12}$/.test(resolvedImdbId) ? resolvedImdbId : undefined,
+      };
+
       try {
         const params = new URLSearchParams({
           slug: movie.slug,
@@ -766,8 +779,9 @@ export default function WatchClient({
         if (movie.name) params.set('title', movie.name);
         if (movie.origin_name) params.set('originName', movie.origin_name);
         if (movie.year) params.set('year', String(movie.year));
-        const epNum = selectedEpSlugRef.current.replace(/\D/g, '');
         if (epNum) params.set('episode', epNum);
+        if (matchOpts.tmdbId) params.set('tmdbId', matchOpts.tmdbId);
+        if (matchOpts.imdbId) params.set('imdbId', matchOpts.imdbId);
 
         const res = await fetch(`/api/source?${params.toString()}`);
         const data = await res.json();
@@ -777,10 +791,10 @@ export default function WatchClient({
         let episodes = data.ok ? data.episodes : [];
 
         // If server proxy returned false for nguonc or ophim (datacenter IP block / origin stop),
-        // fallback to client-side direct fetch in user's browser.
+        // fallback to client-side direct fetch in user's browser with full TMDB/title matching opts.
         if (!isOk && (sourceId === 'nguonc' || sourceId === 'ophim')) {
           try {
-            const clientRes = await fetchEpisodesFromSource(movie.slug, sourceId);
+            const clientRes = await fetchEpisodesFromSource(movie.slug, sourceId, matchOpts);
             if (clientRes.ok && clientRes.episodes && clientRes.episodes.length > 0) {
               episodes = clientRes.episodes;
               isOk = true;
@@ -805,7 +819,7 @@ export default function WatchClient({
         // Direct client fallback on network error
         if (sourceId === 'nguonc') {
           try {
-            const clientRes = await fetchEpisodesFromSource(movie.slug, 'nguonc');
+            const clientRes = await fetchEpisodesFromSource(movie.slug, 'nguonc', matchOpts);
             if (clientRes.ok && clientRes.episodes && clientRes.episodes.length > 0) {
               const ping = `${Date.now() - startTime}ms`;
               setSources((prev) =>
@@ -835,7 +849,7 @@ export default function WatchClient({
         return [];
       }
     },
-    [movie.slug, movie.name, movie.origin_name, movie.year, inferredMediaType]
+    [movie.slug, movie.name, movie.origin_name, movie.year, movie.tmdbId, movie.imdbId, inferredMediaType]
   );
 
   // Defer & stagger secondary source probes so initial playback gets 100% of browser connections & server CPU
@@ -844,12 +858,15 @@ export default function WatchClient({
     const timers: ReturnType<typeof setTimeout>[] = [];
 
     const knownSet = new Set<string>(movie.sources || []);
+    const primaryOrder: Partial<Record<SourceType, number>> = { kkphim: 3, vsmov: 2, ophim: 1 };
     const candidates = SOURCE_CONFIG.filter((cfg) => cfg.id !== initialSource).sort((a, b) => {
-      // Probe known catalog sources first, and put PhimHD at the tail so fast primary sources resolve first
+      // Probe primary classic sources (KKPhim, VSMOV, OPhim) and known catalog sources first; keep slow Render PhimHD at tail
       const aTail = a.id === 'phimhd' ? 1 : 0;
       const bTail = b.id === 'phimhd' ? 1 : 0;
       if (aTail !== bTail) return aTail - bTail;
-      return (knownSet.has(b.id) ? 1 : 0) - (knownSet.has(a.id) ? 1 : 0);
+      const aScore = (primaryOrder[a.id] || 0) + (knownSet.has(a.id) ? 2 : 0);
+      const bScore = (primaryOrder[b.id] || 0) + (knownSet.has(b.id) ? 2 : 0);
+      return bScore - aScore;
     });
 
     const needsImmediateFailover =
@@ -2514,11 +2531,11 @@ export default function WatchClient({
             })}
           </div>
 
-          {/* Dedicated "Thuyết minh" & "Vietsub" Quick-Pick Sections across all live sources */}
+          {/* Dedicated 3-Column Quick-Pick Sections: "Thuyết minh" | "Vietsub" | "Phụ đề" */}
           <div
             style={{
               display: 'grid',
-              gridTemplateColumns: 'repeat(auto-fit, minmax(260px, 1fr))',
+              gridTemplateColumns: 'repeat(auto-fit, minmax(240px, 1fr))',
               gap: '10px',
               marginBottom: '14px',
               paddingTop: '12px',
@@ -2655,6 +2672,154 @@ export default function WatchClient({
               ) : (
                 <div style={{ fontSize: '0.74rem', color: '#a1a1aa' }}>
                   Đang quét các link phát Vietsub khả dụng...
+                </div>
+              )}
+            </div>
+
+            {/* Mục 3: Phụ đề (Toàn bộ các link cào phụ đề rời VI/EN) */}
+            <div
+              style={{
+                background: 'rgba(168, 85, 247, 0.06)',
+                border: '1px solid rgba(192, 132, 252, 0.24)',
+                borderRadius: '9px',
+                padding: '10px 12px',
+              }}
+            >
+              <div
+                style={{
+                  display: 'flex',
+                  alignItems: 'center',
+                  justifyContent: 'space-between',
+                  marginBottom: '8px',
+                  fontSize: '0.78rem',
+                  fontWeight: 800,
+                  color: '#d8b4fe',
+                }}
+              >
+                <span style={{ display: 'inline-flex', alignItems: 'center', gap: '6px' }}>
+                  <i className="fas fa-file-lines"></i>
+                  <span>Phụ đề</span>
+                </span>
+                <span style={{ display: 'inline-flex', alignItems: 'center', gap: '8px', fontSize: '0.7rem', opacity: 0.9 }}>
+                  <span>{subTracks.length} link</span>
+                  <button
+                    type="button"
+                    onClick={() => void harvestSubtitles()}
+                    disabled={subStatus === 'loading'}
+                    title="Quét lại toàn bộ nguồn phụ đề"
+                    style={{
+                      background: 'rgba(192, 132, 252, 0.14)',
+                      border: '1px solid rgba(192, 132, 252, 0.28)',
+                      color: '#e9d5ff',
+                      borderRadius: '4px',
+                      padding: '1px 6px',
+                      fontSize: '0.66rem',
+                      fontWeight: 700,
+                      cursor: subStatus === 'loading' ? 'wait' : 'pointer',
+                    }}
+                  >
+                    <i className={`fas ${subStatus === 'loading' ? 'fa-spinner fa-spin' : 'fa-rotate-right'}`}></i>
+                  </button>
+                </span>
+              </div>
+
+              {subTracks.length > 0 ? (
+                <div style={{ display: 'flex', flexWrap: 'wrap', gap: '6px', maxHeight: '210px', overflowY: 'auto' }}>
+                  {subTracks.map((track) => {
+                    const isVi = track.lang === 'vi' || track.verifiedVietnamese;
+                    const isPicked =
+                      showSubtitles &&
+                      ((isVi && activeViSubTrack?.id === track.id) ||
+                        (!isVi && activeEnSubTrack?.id === track.id));
+                    const shortRelease =
+                      track.releaseName && track.releaseName.length > 26
+                        ? `${track.releaseName.slice(0, 26)}…`
+                        : track.releaseName;
+
+                    return (
+                      <button
+                        key={`harvest-sub-${track.id}`}
+                        type="button"
+                        title={`${track.source} • ${track.releaseName} (${track.cueCount} dòng)${track.sampleLine ? `\n“${track.sampleLine}”` : ''}`}
+                        onClick={() => {
+                          if (isVi) {
+                            setSelectedViSubId(track.id);
+                            if (captionSettings.mode === 'off' || captionSettings.mode === 'en') {
+                              handleCaptionSettingsChange({
+                                ...captionSettings,
+                                mode: captionSettings.mode === 'en' ? 'bilingual' : 'vi',
+                              });
+                            }
+                          } else {
+                            setSelectedEnSubId(track.id);
+                            if (captionSettings.mode === 'off') {
+                              handleCaptionSettingsChange({ ...captionSettings, mode: 'en' });
+                            } else if (captionSettings.mode === 'vi') {
+                              handleCaptionSettingsChange({ ...captionSettings, mode: 'bilingual' });
+                            }
+                          }
+                        }}
+                        style={{
+                          display: 'inline-flex',
+                          alignItems: 'center',
+                          gap: '5px',
+                          padding: '5px 9px',
+                          borderRadius: '6px',
+                          fontSize: '0.73rem',
+                          fontWeight: 700,
+                          cursor: 'pointer',
+                          maxWidth: '100%',
+                          border:
+                            '1px solid ' +
+                            (isPicked ? '#c084fc' : 'rgba(192, 132, 252, 0.25)'),
+                          background: isPicked
+                            ? 'rgba(168, 85, 247, 0.3)'
+                            : 'rgba(0,0,0,0.28)',
+                          color: isPicked ? '#faf5ff' : '#e9d5ff',
+                        }}
+                      >
+                        <span
+                          style={{
+                            fontSize: '0.62rem',
+                            fontWeight: 800,
+                            padding: '1px 4px',
+                            borderRadius: '3px',
+                            background: isVi ? 'rgba(16, 185, 129, 0.24)' : 'rgba(251, 191, 36, 0.22)',
+                            color: isVi ? '#6ee7b7' : '#fde68a',
+                            flexShrink: 0,
+                          }}
+                        >
+                          {isVi ? 'VI' : 'EN'}
+                        </span>
+                        <span style={{ flexShrink: 0 }}>{track.source}</span>
+                        {shortRelease && (
+                          <span
+                            style={{
+                              opacity: 0.72,
+                              fontWeight: 600,
+                              overflow: 'hidden',
+                              textOverflow: 'ellipsis',
+                              whiteSpace: 'nowrap',
+                            }}
+                          >
+                            · {shortRelease}
+                          </span>
+                        )}
+                        <span style={{ fontSize: '0.64rem', color: '#c4b5fd', flexShrink: 0, fontVariantNumeric: 'tabular-nums' }}>
+                          {track.cueCount} dòng
+                        </span>
+                      </button>
+                    );
+                  })}
+                </div>
+              ) : subStatus === 'loading' || subStatus === 'idle' ? (
+                <div style={{ fontSize: '0.74rem', color: '#c4b5fd', display: 'flex', alignItems: 'center', gap: '6px' }}>
+                  <i className="fas fa-spinner fa-spin"></i>
+                  <span>Đang cào toàn bộ link phụ đề (Film4K, OpenSubtitles, YTS, VNStream)...</span>
+                </div>
+              ) : (
+                <div style={{ fontSize: '0.74rem', color: '#a1a1aa' }}>
+                  Chưa tìm thấy phụ đề rời cho tập này.
                 </div>
               )}
             </div>

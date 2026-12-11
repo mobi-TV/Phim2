@@ -2,6 +2,7 @@ import zlib from 'zlib';
 import {
   FIML4K_ORIGIN,
   FIML4K_USER_AGENT,
+  extractFiml4kHlsSourcePath,
   findFiml4kWatchMatch,
   inspectFiml4kMasterPlaylist,
   validateFiml4kPath,
@@ -618,26 +619,27 @@ async function fetchFilm4kDirectSubtitles(opts: {
         (targetS === 1 ? watch.episodes.find((x: any) => Number(x.episode) === targetE) : undefined) ||
         (targetE === 1 && targetS === 1 ? watch.episodes[0] : undefined);
       if (!ep) return [];
-      const srcUrl = ep?.sources?.[0]?.url || '';
-      masterPath = validateFiml4kPath(srcUrl);
+      masterPath = extractFiml4kHlsSourcePath(ep.sources);
     } else {
-      masterPath = validateFiml4kPath(watch.sources?.[0]?.url || watch.movie?.hlsUrl || '');
+      masterPath = extractFiml4kHlsSourcePath(watch.sources, watch.movie?.hlsUrl);
     }
     if (!masterPath) return [];
 
-    const info = await inspectFiml4kMasterPlaylist(masterPath, `sub:${resolvedSlug}:${opts.season || 1}:${opts.episode || 0}`, 3200);
+    const info = await inspectFiml4kMasterPlaylist(masterPath, `sub:${resolvedSlug}:${opts.season || 1}:${opts.episode || 0}`, 3600);
     if (!info || info.vttTracks.length === 0) return [];
 
     const out: Partial<HarvestedSubtitleCandidate>[] = [];
-    for (const tr of info.vttTracks.slice(0, 4)) {
-      const validVtt = validateFiml4kPath(tr.vttPath);
-      if (!validVtt) continue;
-      const parsed = await downloadSubtitleBufferToVtt(`${FIML4K_ORIGIN}${validVtt}`, 0, {
-        'User-Agent': FIML4K_USER_AGENT,
-        Referer: `${FIML4K_ORIGIN}/`,
-      });
-      if (parsed) {
-        out.push({
+    const downloaded = await Promise.allSettled(
+      info.vttTracks.slice(0, 4).map(async (tr) => {
+        const validVtt = validateFiml4kPath(tr.vttPath);
+        if (!validVtt) return null;
+        const parsed = await downloadSubtitleBufferToVtt(`${FIML4K_ORIGIN}${validVtt}`, 0, {
+          'User-Agent': FIML4K_USER_AGENT,
+          Referer: `${FIML4K_ORIGIN}/`,
+          Origin: FIML4K_ORIGIN,
+        });
+        if (!parsed) return null;
+        return {
           ...parsed,
           lang: parsed.actualLang,
           source: 'Film4K VTT Trực tiếp',
@@ -645,8 +647,13 @@ async function fetchFilm4kDirectSubtitles(opts: {
           isVnDirect: true,
           exactImdb: true,
           episodeVerified: true,
-          downloads: 2500,
-        });
+          downloads: 2800,
+        } as Partial<HarvestedSubtitleCandidate>;
+      })
+    );
+    for (const r of downloaded) {
+      if (r.status === 'fulfilled' && r.value) {
+        out.push(r.value);
       }
     }
     return out;
@@ -1440,18 +1447,24 @@ export async function harvestSubtitlesForMovie(opts: {
     type: effectiveType,
   });
 
-  // Fast-path: check HieuGaPhim first — if HieuGaPhim already returned official Vietnamese frame-perfect subs,
-  // merge with Film4K (capped at 1.2s wait) and skip slow legacy scrapers!
-  const hieuGaSubs = await hieuGaPromise;
-  const hasOfficialHieuGaVi = hieuGaSubs.some((c) => c.verifiedVietnamese);
+  // Fast-path: await BOTH HieuGaPhim and Film4K direct VTT subtitles in parallel (so Film4K's crisp VI+EN VTT tracks are never truncated!)
+  const [hieuGaSubs, film4kSubs] = await Promise.all([
+    hieuGaPromise,
+    Promise.race([
+      film4kPromise,
+      new Promise<Partial<HarvestedSubtitleCandidate>[]>((r) => setTimeout(() => r([]), 3800)),
+    ]),
+  ]);
+  const hasDirectVi =
+    hieuGaSubs.some((c) => c.verifiedVietnamese) || film4kSubs.some((c) => c.verifiedVietnamese);
 
-  const allCandidates: Partial<HarvestedSubtitleCandidate>[] = [...hieuGaSubs];
+  const allCandidates: Partial<HarvestedSubtitleCandidate>[] = [...film4kSubs, ...hieuGaSubs];
   let imdbId: string | null = null;
   const searchTitle = cleanSearchTitleForSub(
     opts.originName || opts.title || (opts.slug || '').replace(/[-_]/g, ' ')
   );
 
-  if (hasOfficialHieuGaVi) {
+  if (hasDirectVi) {
     // Still enrich with fast parallel community Vietnamese sources within a tight 1.8s budget
     const fastImdb = await Promise.race([
       imdbPromise,
@@ -1459,7 +1472,6 @@ export async function harvestSubtitlesForMovie(opts: {
     ]);
     imdbId = fastImdb;
     const bonusTasks: Promise<Partial<HarvestedSubtitleCandidate>[]>[] = [
-      film4kPromise,
       fetchOpenSubtitlesV3Candidates({
         type: effectiveType,
         imdbId,
@@ -1497,7 +1509,6 @@ export async function harvestSubtitlesForMovie(opts: {
     imdbId = await imdbPromise;
 
     const viTasks: Promise<Partial<HarvestedSubtitleCandidate>[]>[] = [
-      film4kPromise,
       fetchOpenSubtitlesV3Candidates({
         type: effectiveType,
         imdbId,

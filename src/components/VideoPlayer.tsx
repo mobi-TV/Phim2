@@ -122,35 +122,90 @@ interface VideoPlayerProps {
 
 const PNG_SIG = [0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a];
 
-function unwrapPngPolyglotBuffer(data: ArrayBuffer): ArrayBuffer {
-  if (!data || data.byteLength < 16) return data;
-  const bytes = new Uint8Array(data);
+function toArrayBuffer(data: ArrayBuffer | ArrayBufferView): ArrayBuffer {
+  if (data instanceof ArrayBuffer) return data;
+  return data.buffer.slice(data.byteOffset, data.byteOffset + data.byteLength) as ArrayBuffer;
+}
+
+function unwrapPngPolyglotBuffer(data: ArrayBuffer | ArrayBufferView): ArrayBuffer {
+  const buf = toArrayBuffer(data);
+  if (!buf || buf.byteLength < 16) return buf;
+  const bytes = new Uint8Array(buf);
   for (let i = 0; i < 8; i++) {
-    if (bytes[i] !== PNG_SIG[i]) return data;
+    if (bytes[i] !== PNG_SIG[i]) return buf;
   }
-  const view = new DataView(data);
+  const view = new DataView(buf);
   let off = 8;
   while (off + 12 <= bytes.length && off <= 16384) {
     const chunkLen = view.getUint32(off, false);
     const next = off + 12 + chunkLen;
-    if (next > bytes.length) return data;
+    if (next > bytes.length) return buf;
     if (
       bytes[off + 4] === 73 &&
       bytes[off + 5] === 69 &&
       bytes[off + 6] === 78 &&
       bytes[off + 7] === 68
     ) {
-      return data.slice(next);
+      return buf.slice(next);
     }
     off = next;
   }
-  return data;
+  return buf;
+}
+
+/**
+ * Progressive streaming PNG-polyglot unwrapper for hls.js `onProgress` chunks.
+ * Buffers initial bytes until the PNG IEND boundary is found, then emits clean fMP4 chunks.
+ */
+class ProgressivePngUnwrapper {
+  private held: Uint8Array[] = [];
+  private heldLen = 0;
+  private resolved = false;
+
+  push(chunk: ArrayBuffer): ArrayBuffer | null {
+    if (this.resolved) return chunk;
+    const u8 = new Uint8Array(chunk);
+    this.held.push(u8);
+    this.heldLen += u8.byteLength;
+
+    const merged = new Uint8Array(this.heldLen);
+    let offset = 0;
+    for (const part of this.held) {
+      merged.set(part, offset);
+      offset += part.byteLength;
+    }
+
+    if (merged.byteLength < PNG_SIG.length) return null;
+    const isPng = PNG_SIG.every((b, idx) => merged[idx] === b);
+    if (!isPng) {
+      this.resolved = true;
+      this.held = [];
+      this.heldLen = 0;
+      return merged.buffer.slice(0, merged.byteLength);
+    }
+
+    const stripped = unwrapPngPolyglotBuffer(merged.buffer);
+    if (stripped.byteLength === merged.byteLength) {
+      // Wait for more bytes until IEND arrives (capped at 16KB)
+      if (merged.byteLength < 16384) return null;
+      this.resolved = true;
+      this.held = [];
+      this.heldLen = 0;
+      return merged.buffer.slice(0, merged.byteLength);
+    }
+
+    this.resolved = true;
+    this.held = [];
+    this.heldLen = 0;
+    return stripped.byteLength > 0 ? stripped : null;
+  }
 }
 
 /**
  * Lazily creates a custom hls.js loader subclass on the client only:
  * 1) Runs 2026 SSAI ad-splice analysis/stripping on HLS media playlists (.m3u8)
- * 2) Strips the ~67-byte PNG polyglot header used by Film4K fMP4 segments.
+ * 2) Strips the ~67-byte PNG polyglot header used by Film4K fMP4 segments (both onProgress & onSuccess)
+ * 3) Converts 67-byte empty PNG placeholder decoys into clean 404 errors so hls.js skips instead of crashing MSE.
  */
 function createSmartHlsLoader(
   stripAds: boolean,
@@ -164,7 +219,8 @@ function createSmartHlsLoader(
   if (typeof BaseLoader !== 'function') return undefined;
   return class SmartHlsLoader extends BaseLoader {
     load(context: any, config: any, callbacks: any) {
-      const wrappedCallbacks = {
+      const progUnwrapper = callbacks?.onProgress ? new ProgressivePngUnwrapper() : null;
+      const wrappedCallbacks: any = {
         ...callbacks,
         onSuccess: (response: any, stats: any, ctx: any, networkDetails: any) => {
           if (
@@ -191,12 +247,41 @@ function createSmartHlsLoader(
             } catch {
               // Keep original playlist text on unexpected parse edge cases
             }
-          } else if (response?.data instanceof ArrayBuffer) {
-            response.data = unwrapPngPolyglotBuffer(response.data);
+          } else if (
+            response?.data &&
+            (response.data instanceof ArrayBuffer || ArrayBuffer.isView(response.data))
+          ) {
+            const rawBuf = toArrayBuffer(response.data);
+            const unwrapped = unwrapPngPolyglotBuffer(rawBuf);
+            // Detect 67-byte empty PNG placeholder segments on Film4K CDN
+            if (rawBuf.byteLength > 0 && rawBuf.byteLength <= 128 && unwrapped.byteLength === 0) {
+              callbacks.onError?.(
+                { code: 404, text: 'Empty PNG placeholder segment' },
+                ctx,
+                networkDetails,
+                stats
+              );
+              return;
+            }
+            response.data = unwrapped;
           }
           callbacks.onSuccess(response, stats, ctx, networkDetails);
         },
       };
+
+      if (callbacks?.onProgress && progUnwrapper) {
+        wrappedCallbacks.onProgress = (stats: any, ctx: any, data: any, networkDetails: any) => {
+          if (data && (data instanceof ArrayBuffer || ArrayBuffer.isView(data))) {
+            const clean = progUnwrapper.push(toArrayBuffer(data));
+            if (clean !== null) {
+              callbacks.onProgress(stats, ctx, clean, networkDetails);
+            }
+            return;
+          }
+          callbacks.onProgress(stats, ctx, data, networkDetails);
+        };
+      }
+
       super.load(context, config, wrappedCallbacks);
     }
   };
@@ -820,26 +905,35 @@ export default function VideoPlayer({
           setLoading(false);
         }
       }
-    }, 9000);
+    }, 20000);
 
     let mediaRecoveryCount = 0;
     let networkRetryCount = 0;
+    let skipFragmentCount = 0;
+    let retryTimer: ReturnType<typeof setTimeout> | null = null;
+    let disposed = false;
 
     if (Hls.isSupported()) {
       if (hlsRef.current) hlsRef.current.destroy();
       const SmartLoader = createSmartHlsLoader(stripHlsAds, handleAdPlaylistAnalyzed);
       const hls = new Hls({
         ...(SmartLoader ? { loader: SmartLoader } : {}),
-        maxBufferLength: 12,
-        maxMaxBufferLength: 35,
-        backBufferLength: 20,
-        maxBufferSize: 45 * 1024 * 1024,
+        maxBufferLength: 24,
+        maxMaxBufferLength: 60,
+        backBufferLength: 25,
+        maxBufferSize: 80 * 1024 * 1024,
+        maxBufferHole: 2.5,
         enableWorker: true,
         lowLatencyMode: false,
         startFragPrefetch: true,
         abrEwmaDefaultEstimate: 8000000,
-        fragLoadingTimeOut: 15000,
-        manifestLoadingTimeOut: 10000,
+        fragLoadingTimeOut: 32000,
+        fragLoadingMaxRetry: 4,
+        fragLoadingRetryDelay: 1000,
+        manifestLoadingTimeOut: 15000,
+        manifestLoadingMaxRetry: 3,
+        levelLoadingTimeOut: 15000,
+        levelLoadingMaxRetry: 3,
       });
       hlsRef.current = hls;
       hls.loadSource(m3u8Url);
@@ -862,25 +956,55 @@ export default function VideoPlayer({
       });
 
       hls.on(Hls.Events.ERROR, (_e, data) => {
-        if (data.fatal) {
-          if (data.type === Hls.ErrorTypes.MEDIA_ERROR && mediaRecoveryCount < 2) {
-            mediaRecoveryCount += 1;
-            hls.recoverMediaError();
-            return;
+        if (disposed || !data.fatal) return;
+
+        // Skip over occasional missing / 67-byte empty placeholder segments instead of aborting playback
+        const frag: any = (data as any).frag;
+        const isEmptyOrMissingFrag =
+          frag &&
+          typeof frag.start === 'number' &&
+          typeof frag.duration === 'number' &&
+          frag.sn !== 'initSegment' &&
+          (data.response?.code === 404 ||
+            data.details === Hls.ErrorDetails.FRAG_LOAD_ERROR ||
+            data.details === Hls.ErrorDetails.FRAG_PARSING_ERROR);
+
+        if (isEmptyOrMissingFrag && skipFragmentCount < 3) {
+          const jumpTo = frag.start + Math.max(frag.duration, 2) + 0.5;
+          if (Number.isFinite(jumpTo) && (!video.duration || jumpTo < video.duration - 1)) {
+            skipFragmentCount += 1;
+            try {
+              video.currentTime = jumpTo;
+              hls.startLoad(jumpTo);
+              video.play().catch(() => {});
+              return;
+            } catch {}
           }
-          if (data.type === Hls.ErrorTypes.NETWORK_ERROR && networkRetryCount < 1) {
-            networkRetryCount += 1;
-            hls.startLoad();
-            return;
-          }
-          clearTimeout(fallbackTimer);
-          if (officialPlayerUrl) {
-            setFallbackToEmbed(true);
-          } else {
-            setHlsError('Luồng HLS hiện không phản hồi từ máy chủ nguồn này. Hãy thử đổi trình phát hoặc chuyển sang nguồn khác.');
-          }
-          setLoading(false);
         }
+
+        if (data.type === Hls.ErrorTypes.MEDIA_ERROR && mediaRecoveryCount < 3) {
+          mediaRecoveryCount += 1;
+          hls.recoverMediaError();
+          return;
+        }
+        if (data.type === Hls.ErrorTypes.NETWORK_ERROR && networkRetryCount < 4) {
+          networkRetryCount += 1;
+          const delay = Math.min(3000, 500 * Math.pow(2, networkRetryCount - 1));
+          if (retryTimer) clearTimeout(retryTimer);
+          retryTimer = setTimeout(() => {
+            if (!disposed && hlsRef.current === hls) {
+              hls.startLoad();
+            }
+          }, delay);
+          return;
+        }
+        clearTimeout(fallbackTimer);
+        if (officialPlayerUrl) {
+          setFallbackToEmbed(true);
+        } else {
+          setHlsError('Luồng HLS hiện không phản hồi từ máy chủ nguồn này. Hãy thử đổi trình phát hoặc chuyển sang nguồn khác.');
+        }
+        setLoading(false);
       });
     } else if (video.canPlayType('application/vnd.apple.mpegurl')) {
       const safariUrl = m3u8Url.replace(/[&?]directParts=1/g, '');
@@ -907,7 +1031,9 @@ export default function VideoPlayer({
     }
 
     return () => {
+      disposed = true;
       clearTimeout(fallbackTimer);
+      if (retryTimer) clearTimeout(retryTimer);
       if (hlsRef.current) {
         hlsRef.current.destroy();
         hlsRef.current = null;

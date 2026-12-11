@@ -1,5 +1,21 @@
 import { MovieDetailResponse, MovieItem, MovieListResponse, MovieServer } from '@/types/movie';
-import { fetchFiml4kEpisodesForWatch } from '@/lib/fiml4k';
+import {
+  fetchFiml4kCatalog,
+  fetchFiml4kDetailResponse,
+  fetchFiml4kEpisodesForWatch,
+  searchFiml4kMovies,
+} from '@/lib/fiml4k';
+import {
+  fetchAuraflixCatalog,
+  fetchAuraflixCatalogPage,
+  fetchAuraflixDetailResponse,
+  fetchAuraflixEpisodesForWatch,
+  searchAuraflixMovies,
+} from '@/lib/auraflix';
+import {
+  fetchHieugaphimCatalog,
+  searchHieugaphim,
+} from '@/lib/hieugaphim';
 
 export type SourceType =
   | 'nguonc'
@@ -9,7 +25,8 @@ export type SourceType =
   | 'hieugaphim'
   | 'film4k'
   | 'phimhayvip'
-  | 'phimhd';
+  | 'phimhd'
+  | 'auraflix';
 
 export const SOURCES: Record<SourceType, { name: string; api: string; imgCdn: string; label: string; desc: string }> = {
   nguonc: {
@@ -68,6 +85,13 @@ export const SOURCES: Record<SourceType, { name: string; api: string; imgCdn: st
     api: 'https://phimhd.onrender.com',
     imgCdn: 'https://phimimg.com/',
   },
+  auraflix: {
+    name: 'AuraFlix VIP',
+    label: 'AuraFlix VIP (ViCDN · CMS)',
+    desc: 'auraflix.vip • ViCDN HLS • AuraFlix CMS FHD',
+    api: 'https://auraflix.vip/api',
+    imgCdn: 'https://image.tmdb.org/t/p/w400/',
+  },
 };
 
 interface SlugSourceRecord {
@@ -82,6 +106,8 @@ interface SlugSourceRecord {
   quality?: string;
   lang?: string;
   episodeCurrent?: string;
+  tmdbId?: string;
+  imdbId?: string;
   expiry: number;
 }
 
@@ -161,6 +187,8 @@ export function slimMovieCard(movie: MovieItem, keepShortContent = false): Movie
     ...(voteCount ? { voteCount } : {}),
     ...(movie.heroRank ? { heroRank: movie.heroRank } : {}),
     ...(movie.chartTag ? { chartTag: movie.chartTag } : {}),
+    ...(movie.tmdbId ? { tmdbId: movie.tmdbId } : {}),
+    ...(movie.imdbId ? { imdbId: movie.imdbId } : {}),
     ...(sources ? { sources } : {}),
     ...(sourceCount ? { sourceCount } : {}),
     ...(keepShortContent && Array.isArray(movie.category) && movie.category.length > 0
@@ -616,15 +644,13 @@ export async function getKnownAnimeCatalog(): Promise<{
   animeTitleKeys: Set<string>;
   animeMovies: MovieItem[];
 }> {
-  const [kk1, kk2, nc1, vs1, f4k1] = await Promise.all([
+  const [kk1, kk2, nc1, vs1, f4kAnimeRes, afAnimeItems] = await Promise.all([
     fetchRaw<any>('https://phimapi.com/v1/api/danh-sach/hoat-hinh?page=1&limit=48', 180, 3200),
     fetchRaw<any>('https://phimapi.com/v1/api/danh-sach/hoat-hinh?page=2&limit=48', 180, 3200),
     fetchRaw<any>('https://phim.nguonc.com/api/films/danh-sach/hoat-hinh?page=1', 180, 3200),
     fetchRaw<any>('https://vsmov.com/api/danh-sach/hoat-hinh?page=1', 180, 3200),
-    fetchRaw<any>('https://fiml4k.fun/api/home?page=1', 180, 3400, {
-      Referer: 'https://fiml4k.fun/',
-      Origin: 'https://fiml4k.fun',
-    }),
+    fetchFiml4kCatalog({ genre: 'hoat-hinh', page: 1, limit: 24, timeoutMs: 3600 }),
+    fetchAuraflixCatalog({ type: 'hoat-hinh', page: 1, limit: 24 }),
   ]);
 
   const batches: { source: SourceType; items: MovieItem[] }[] = [];
@@ -648,14 +674,16 @@ export async function getKnownAnimeCatalog(): Promise<{
       items: filterSafeMovies(vs1.items.map((item: any) => ({ ...normalizeVsmovItem(item), type: 'hoathinh' }))),
     });
   }
-  if (Array.isArray(f4k1?.list) && f4k1.list.length > 0) {
-    const f4kAnime = filterSafeMovies(f4k1.list.map(normalizeFilm4kListItem))
-      .filter((m) =>
-        (m.category || []).some((c) => /hoat-hinh|animation|anime/i.test(`${c.slug} ${c.name}`))
-      )
-      .map((m) => ({ ...m, type: 'hoathinh' }));
+  if (f4kAnimeRes.items.length > 0) {
+    const f4kAnime = filterSafeMovies(f4kAnimeRes.items).map((m) => ({ ...m, type: 'hoathinh' }));
     if (f4kAnime.length > 0) {
       batches.push({ source: 'film4k', items: f4kAnime });
+    }
+  }
+  if (afAnimeItems.length > 0) {
+    const afAnime = filterSafeMovies(afAnimeItems).map((m) => ({ ...m, type: 'hoathinh' }));
+    if (afAnime.length > 0) {
+      batches.push({ source: 'auraflix', items: afAnime });
     }
   }
 
@@ -729,6 +757,18 @@ function normalizeNguonCItem(item: any): MovieItem {
   };
 }
 
+function extractTmdbImdbIds(item: any): { tmdbId?: string; imdbId?: string } {
+  const rawTmdb = item?.tmdbId ?? item?.tmdb_id ?? item?.tmdb?.id;
+  const tmdbStr = rawTmdb !== undefined && rawTmdb !== null ? String(rawTmdb).trim() : '';
+  const tmdbId = /^\d{1,10}$/.test(tmdbStr) ? tmdbStr : undefined;
+
+  const rawImdb = item?.imdbId ?? item?.imdb_id ?? item?.imdb?.id;
+  const imdbStr = rawImdb !== undefined && rawImdb !== null ? String(rawImdb).trim().toLowerCase() : '';
+  const imdbId = /^tt\d{4,12}$/.test(imdbStr) ? imdbStr : undefined;
+
+  return { tmdbId, imdbId };
+}
+
 /**
  * Normalize KKPhim list item to MovieItem
  */
@@ -741,6 +781,7 @@ function normalizeKKItem(item: any): MovieItem {
 
   const kkRating = Number(item?.tmdb?.vote_average || item?.imdb?.vote_average || 0);
   const kkVotes = Number(item?.tmdb?.vote_count || item?.imdb?.vote_count || 0);
+  const { tmdbId, imdbId } = extractTmdbImdbIds(item);
   return {
     _id: item._id || item.slug,
     name: item.name || '',
@@ -761,6 +802,8 @@ function normalizeKKItem(item: any): MovieItem {
     view: Number(item.view) || 0,
     ...(kkRating > 0 && kkRating <= 10 ? { rating: Math.round(kkRating * 10) / 10 } : {}),
     ...(kkVotes > 0 ? { voteCount: kkVotes } : {}),
+    ...(tmdbId ? { tmdbId } : {}),
+    ...(imdbId ? { imdbId } : {}),
     category: Array.isArray(item.category) ? item.category : [],
     country: Array.isArray(item.country) ? item.country : [],
   };
@@ -777,6 +820,7 @@ function normalizeOPhimItem(item: any): MovieItem {
   const thumb = getImageUrl(thumbPath, 'ophim');
   const opRating = Number(item?.tmdb?.vote_average || item?.imdb?.vote_average || 0);
   const opVotes = Number(item?.tmdb?.vote_count || item?.imdb?.vote_count || 0);
+  const { tmdbId, imdbId } = extractTmdbImdbIds(item);
 
   return {
     _id: item._id || item.slug,
@@ -798,6 +842,8 @@ function normalizeOPhimItem(item: any): MovieItem {
     view: Number(item.view) || 0,
     ...(opRating > 0 && opRating <= 10 ? { rating: Math.round(opRating * 10) / 10 } : {}),
     ...(opVotes > 0 ? { voteCount: opVotes } : {}),
+    ...(tmdbId ? { tmdbId } : {}),
+    ...(imdbId ? { imdbId } : {}),
     category: Array.isArray(item.category) ? item.category : [],
     country: Array.isArray(item.country) ? item.country : [],
   };
@@ -818,6 +864,7 @@ function normalizeVsmovItem(item: any): MovieItem {
   const tmdbType = String(item?.tmdb?.type || '').toLowerCase();
   const vsRating = Number(item?.tmdb?.vote_average || item?.imdb?.vote_average || 0);
   const vsVotes = Number(item?.tmdb?.vote_count || item?.imdb?.vote_count || 0);
+  const { tmdbId, imdbId } = extractTmdbImdbIds(item);
   return {
     _id: String(item._id || item.slug || ''),
     name: String(item.name || ''),
@@ -836,6 +883,8 @@ function normalizeVsmovItem(item: any): MovieItem {
     chieurap: Boolean(item.chieurap),
     ...(vsRating > 0 && vsRating <= 10 ? { rating: Math.round(vsRating * 10) / 10 } : {}),
     ...(vsVotes > 0 ? { voteCount: vsVotes } : {}),
+    ...(tmdbId ? { tmdbId } : {}),
+    ...(imdbId ? { imdbId } : {}),
     category: Array.isArray(item.category) ? item.category : [],
     country: Array.isArray(item.country) ? item.country : [],
   };
@@ -872,6 +921,7 @@ function normalizePhimHayItem(item: any): MovieItem {
   if (langParts.length === 0) langParts.push('Vietsub');
 
   const phRating = Number(item?.imdb_rating || item?.rating || item?.tmdb_rating || 0);
+  const { tmdbId, imdbId } = extractTmdbImdbIds(item);
   return {
     _id: String(item.public_id || item._id || item.slug || ''),
     name: String(item.title || item.name || '').trim(),
@@ -891,6 +941,8 @@ function normalizePhimHayItem(item: any): MovieItem {
     type: isAnime ? 'hoathinh' : isSingle ? 'single' : 'series',
     chieurap: Boolean(item.chieurap || item.is_theater),
     ...(phRating > 0 && phRating <= 10 ? { rating: Math.round(phRating * 10) / 10 } : {}),
+    ...(tmdbId ? { tmdbId } : {}),
+    ...(imdbId ? { imdbId } : {}),
     category: Array.isArray(item.genres)
       ? item.genres.map((g: any) => ({
           id: String(g._id || g.id || g.slug || ''),
@@ -1071,9 +1123,9 @@ function imageReliabilityScore(url?: string): number {
 
 /**
  * Multi-source Union & Smart Deduplication Engine:
+ * - Collapses identical titles across all 9 sources using deterministic TMDB ID -> IMDb ID -> slug -> normalized title/origin+year matching
  * - Movies present in any single source appear in full (zero dropped exclusive titles)
- * - Movies present across multiple sources collapse into 1 unified catalog card with `sources` + `sourceCount`
- * - Registers canonical slug -> source list & per-source slugs in globalThis RAM for instant playback routing
+ * - Registers canonical slug, every per-source slug, plus tmdb:<id> / imdb:<id> in globalThis RAM for instant cross-source routing
  */
 export function mergeMultiSourceCatalogs(
   batches: { source: SourceType; items: MovieItem[] }[]
@@ -1087,6 +1139,8 @@ export function mergeMultiSourceCatalogs(
 
   const entries: MergedEntry[] = [];
   const bySlug = new Map<string, MergedEntry>();
+  const byTmdbKey = new Map<string, MergedEntry>();
+  const byImdbKey = new Map<string, MergedEntry>();
   const byTitleKey = new Map<string, MergedEntry>();
   const byOriginKey = new Map<string, MergedEntry>();
 
@@ -1104,12 +1158,19 @@ export function mergeMultiSourceCatalogs(
       const yearStr = item.year && item.year >= 1950 ? String(item.year) : '';
       const nameYearKey = nameKey ? `${nameKey}:${yearStr}` : '';
       const originYearKey = originKey && originKey.length >= 4 ? `${originKey}:${yearStr}` : '';
+      const mediaKind = item.type === 'single' || item.type === 'movie' ? 'm' : 's';
+      const tmdbId = item.tmdbId && /^\d{1,10}$/.test(item.tmdbId) ? item.tmdbId : '';
+      const imdbId = item.imdbId && /^tt\d{4,12}$/i.test(item.imdbId) ? item.imdbId.toLowerCase() : '';
+      const tmdbTypedKey = tmdbId ? `${mediaKind}:${tmdbId}` : '';
 
       const existing =
+        (tmdbTypedKey ? byTmdbKey.get(tmdbTypedKey) : undefined) ||
+        (imdbId ? byImdbKey.get(imdbId) : undefined) ||
         bySlug.get(slug) ||
         (nameYearKey ? byTitleKey.get(nameYearKey) : undefined) ||
-        (nameKey.length >= 6 ? byTitleKey.get(nameKey) : undefined) ||
-        (originYearKey ? byOriginKey.get(originYearKey) : undefined);
+        (nameKey.length >= 5 ? byTitleKey.get(nameKey) : undefined) ||
+        (originYearKey ? byOriginKey.get(originYearKey) : undefined) ||
+        (originKey.length >= 6 ? byOriginKey.get(originKey) : undefined);
 
       if (existing) {
         if (!existing.sources.includes(batch.source)) {
@@ -1117,6 +1178,14 @@ export function mergeMultiSourceCatalogs(
         }
         if (!existing.sourceSlugs[batch.source]) {
           existing.sourceSlugs[batch.source] = item.slug;
+        }
+        if (tmdbId && !existing.movie.tmdbId) {
+          existing.movie.tmdbId = tmdbId;
+          byTmdbKey.set(tmdbTypedKey, existing);
+        }
+        if (imdbId && !existing.movie.imdbId) {
+          existing.movie.imdbId = imdbId;
+          byImdbKey.set(imdbId, existing);
         }
         if (qualityScore(item.quality) > qualityScore(existing.movie.quality)) {
           existing.movie.quality = item.quality;
@@ -1142,10 +1211,17 @@ export function mergeMultiSourceCatalogs(
         if ((!existing.movie.country || existing.movie.country.length === 0) && item.country?.length) {
           existing.movie.country = item.country;
         }
+        // Keep KKPhim as preferred canonical slug whenever present across merged sources
         if (batch.source === 'kkphim' && !existing.sources.slice(0, -1).includes('kkphim')) {
           existing.movie.slug = item.slug;
           bySlug.set(slug, existing);
         }
+        // Index alternate slug/keys so subsequent sources hit this merged entry too
+        bySlug.set(slug, existing);
+        if (nameYearKey && !byTitleKey.has(nameYearKey)) byTitleKey.set(nameYearKey, existing);
+        if (nameKey.length >= 5 && !byTitleKey.has(nameKey)) byTitleKey.set(nameKey, existing);
+        if (originYearKey && !byOriginKey.has(originYearKey)) byOriginKey.set(originYearKey, existing);
+        if (originKey.length >= 6 && !byOriginKey.has(originKey)) byOriginKey.set(originKey, existing);
       } else {
         const entry: MergedEntry = {
           movie: {
@@ -1159,16 +1235,19 @@ export function mergeMultiSourceCatalogs(
         };
         entries.push(entry);
         bySlug.set(slug, entry);
+        if (tmdbTypedKey) byTmdbKey.set(tmdbTypedKey, entry);
+        if (imdbId) byImdbKey.set(imdbId, entry);
         if (nameYearKey) byTitleKey.set(nameYearKey, entry);
-        if (nameKey.length >= 6 && !byTitleKey.has(nameKey)) byTitleKey.set(nameKey, entry);
+        if (nameKey.length >= 5 && !byTitleKey.has(nameKey)) byTitleKey.set(nameKey, entry);
         if (originYearKey) byOriginKey.set(originYearKey, entry);
+        if (originKey.length >= 6 && !byOriginKey.has(originKey)) byOriginKey.set(originKey, entry);
       }
     }
   }
 
   const now = Date.now();
   const recordExpiry = now + STALE_TTL;
-  if (_slugSourceMap.size > 4000) {
+  if (_slugSourceMap.size > 6000) {
     _slugSourceMap.clear();
   }
 
@@ -1180,12 +1259,18 @@ export function mergeMultiSourceCatalogs(
     };
 
     const canonicalSlug = mergedMovie.slug.toLowerCase().trim();
-    const prevRec = _slugSourceMap.get(canonicalSlug);
+    const prevRec =
+      _slugSourceMap.get(canonicalSlug) ||
+      (mergedMovie.tmdbId ? _slugSourceMap.get(`tmdb:${mergedMovie.tmdbId}`) : undefined) ||
+      (mergedMovie.imdbId ? _slugSourceMap.get(`imdb:${mergedMovie.imdbId.toLowerCase()}`) : undefined);
+
     const mergedSources = Array.from(new Set([...(prevRec?.sources || []), ...e.sources])) as SourceType[];
     const mergedSourceSlugs: Partial<Record<SourceType, string>> = {
       ...(prevRec?.sourceSlugs || {}),
       ...e.sourceSlugs,
     };
+    const finalTmdb = mergedMovie.tmdbId || prevRec?.tmdbId;
+    const finalImdb = mergedMovie.imdbId || prevRec?.imdbId;
 
     const rec: SlugSourceRecord = {
       sources: mergedSources,
@@ -1199,15 +1284,22 @@ export function mergeMultiSourceCatalogs(
       quality: mergedMovie.quality,
       lang: mergedMovie.lang,
       episodeCurrent: mergedMovie.episode_current,
+      tmdbId: finalTmdb,
+      imdbId: finalImdb,
       expiry: recordExpiry,
     };
+
     _slugSourceMap.set(canonicalSlug, rec);
     for (const sSlug of Object.values(mergedSourceSlugs)) {
       if (sSlug && sSlug.toLowerCase().trim() !== canonicalSlug) {
         _slugSourceMap.set(sSlug.toLowerCase().trim(), rec);
       }
     }
+    if (finalTmdb) _slugSourceMap.set(`tmdb:${finalTmdb}`, rec);
+    if (finalImdb) _slugSourceMap.set(`imdb:${finalImdb.toLowerCase()}`, rec);
 
+    if (finalTmdb && !mergedMovie.tmdbId) mergedMovie.tmdbId = finalTmdb;
+    if (finalImdb && !mergedMovie.imdbId) mergedMovie.imdbId = finalImdb;
     if (mergedSources.length > (mergedMovie.sourceCount || 1)) {
       mergedMovie.sources = mergedSources;
       mergedMovie.sourceCount = mergedSources.length;
@@ -1369,7 +1461,16 @@ async function doFetchRaw<T>(
  * Deduplicates across sources into 1 catalog card while surfacing exclusive movies & source count
  */
 export async function getLatestMovies(page: number = 1): Promise<MovieListResponse | null> {
-  const [kkData, nguoncData, vsmovData, phimhayData, film4kData, phimhdData] = await Promise.all([
+  const [
+    kkData,
+    nguoncData,
+    vsmovData,
+    phimhayData,
+    film4kRes,
+    auraflixItems,
+    hieugaphimRes,
+    phimhdData,
+  ] = await Promise.all([
     fetchRaw<any>(`https://phimapi.com/danh-sach/phim-moi-cap-nhat?page=${page}`, 180, 3200),
     fetchRaw<any>(`https://phim.nguonc.com/api/films/phim-moi-cap-nhat?page=${page}`, 180, 3200),
     fetchRaw<any>(`https://vsmov.com/api/danh-sach/phim-moi-cap-nhat?page=${page}`, 180, 3400),
@@ -1379,20 +1480,24 @@ export async function getLatestMovies(page: number = 1): Promise<MovieListRespon
       3400,
       { Referer: 'https://phimhay.lat/', Origin: 'https://phimhay.lat' }
     ),
-    page <= 3
-      ? fetchRaw<any>(
-          `https://fiml4k.fun/api/home?page=${page}`,
-          180,
-          3600,
-          { Referer: 'https://fiml4k.fun/', Origin: 'https://fiml4k.fun' }
-        )
-      : Promise.resolve(null),
+    fetchFiml4kCatalog({ page, limit: 24, timeoutMs: 3600 }),
+    fetchAuraflixCatalog({ page, limit: 24, excludeAnime: true }),
+    fetchHieugaphimCatalog({ page, limit: 20, includeExploreBacking: false, timeoutMs: 3600 }),
     page === 1
       ? fetchRaw<any>(`https://phimhd.onrender.com/catalog/movie/ivy_home_0.json`, 180, 3400)
       : Promise.resolve(null),
   ]);
 
   const batches: { source: SourceType; items: MovieItem[] }[] = [];
+  if (film4kRes.items.length > 0) {
+    batches.push({ source: 'film4k', items: filterSafeMovies(film4kRes.items) });
+  }
+  if (auraflixItems.length > 0) {
+    batches.push({ source: 'auraflix', items: filterSafeMovies(auraflixItems) });
+  }
+  if (hieugaphimRes.items.length > 0) {
+    batches.push({ source: 'hieugaphim', items: filterSafeMovies(hieugaphimRes.items) });
+  }
   if (Array.isArray(phimhayData?.result?.items) && phimhayData.result.items.length > 0) {
     batches.push({ source: 'phimhayvip', items: filterSafeMovies(phimhayData.result.items.map(normalizePhimHayItem)) });
   }
@@ -1401,9 +1506,6 @@ export async function getLatestMovies(page: number = 1): Promise<MovieListRespon
   }
   if (Array.isArray(nguoncData?.items) && nguoncData.items.length > 0) {
     batches.push({ source: 'nguonc', items: filterSafeMovies(nguoncData.items.map(normalizeNguonCItem)) });
-  }
-  if (Array.isArray(film4kData?.list) && film4kData.list.length > 0) {
-    batches.push({ source: 'film4k', items: filterSafeMovies(film4kData.list.map(normalizeFilm4kListItem)) });
   }
   if (Array.isArray(kkData?.items) && kkData.items.length > 0) {
     batches.push({ source: 'kkphim', items: filterSafeMovies(kkData.items.map(normalizeKKItem)) });
@@ -1451,15 +1553,20 @@ export async function getLatestMovies(page: number = 1): Promise<MovieListRespon
  */
 export async function getMultiSourceExclusiveFeeds(): Promise<{
   vip4kPool: MovieItem[];
+  auraflixPool: MovieItem[];
+  hieugaphimPool: MovieItem[];
   vsmovNguoncPool: MovieItem[];
   chinaAsiaPool: MovieItem[];
 }> {
   const [
     phimhayP1,
     phimhayP2,
-    film4kP1,
-    film4kP2,
-    film4kP3,
+    film4kUltra4k,
+    film4kTopViews,
+    film4kDub,
+    film4kLatestP2,
+    auraflixLiveP1,
+    hieugaphimP1,
     vsmovLatest2,
     vsmovBo2,
     nguoncLatest2,
@@ -1477,18 +1584,12 @@ export async function getMultiSourceExclusiveFeeds(): Promise<{
       Referer: 'https://phimhay.lat/',
       Origin: 'https://phimhay.lat',
     }),
-    fetchRaw<any>('https://fiml4k.fun/api/home?page=1', 180, 3800, {
-      Referer: 'https://fiml4k.fun/',
-      Origin: 'https://fiml4k.fun',
-    }),
-    fetchRaw<any>('https://fiml4k.fun/api/home?page=2', 180, 3800, {
-      Referer: 'https://fiml4k.fun/',
-      Origin: 'https://fiml4k.fun',
-    }),
-    fetchRaw<any>('https://fiml4k.fun/api/home?page=3', 180, 3800, {
-      Referer: 'https://fiml4k.fun/',
-      Origin: 'https://fiml4k.fun',
-    }),
+    fetchFiml4kCatalog({ res: '4K', page: 1, limit: 24, timeoutMs: 3800 }),
+    fetchFiml4kCatalog({ sort: 'views', page: 1, limit: 24, timeoutMs: 3800 }),
+    fetchFiml4kCatalog({ dubOnly: true, page: 1, limit: 24, timeoutMs: 3800 }),
+    fetchFiml4kCatalog({ page: 2, limit: 24, timeoutMs: 3800 }),
+    fetchAuraflixCatalog({ page: 1, limit: 48, excludeAnime: true }),
+    fetchHieugaphimCatalog({ page: 1, limit: 36, includeExploreBacking: true, timeoutMs: 4200 }),
     fetchRaw<any>('https://vsmov.com/api/danh-sach/phim-moi-cap-nhat?page=2', 180, 3600),
     fetchRaw<any>('https://vsmov.com/api/danh-sach/phim-bo?page=2', 180, 3600),
     fetchRaw<any>('https://phim.nguonc.com/api/films/phim-moi-cap-nhat?page=2', 180, 3200),
@@ -1500,15 +1601,16 @@ export async function getMultiSourceExclusiveFeeds(): Promise<{
   ]);
 
   const vip4kBatches: { source: SourceType; items: MovieItem[] }[] = [];
-  const f4kAll = [
-    ...(Array.isArray(film4kP1?.list) ? film4kP1.list : []),
-    ...(Array.isArray(film4kP2?.list) ? film4kP2.list : []),
-    ...(Array.isArray(film4kP3?.list) ? film4kP3.list : []),
+  const f4kCombined = [
+    ...film4kUltra4k.items,
+    ...film4kTopViews.items,
+    ...film4kDub.items,
+    ...film4kLatestP2.items,
   ];
-  if (f4kAll.length > 0) {
+  if (f4kCombined.length > 0) {
     vip4kBatches.push({
       source: 'film4k',
-      items: filterSafeMovies(f4kAll.map(normalizeFilm4kListItem)),
+      items: filterSafeMovies(f4kCombined),
     });
   }
   const phAll = [
@@ -1521,6 +1623,16 @@ export async function getMultiSourceExclusiveFeeds(): Promise<{
       items: filterSafeMovies(phAll.map(normalizePhimHayItem)),
     });
   }
+
+  const auraflixSafe = filterSafeMovies(auraflixLiveP1);
+  const auraflixPool = auraflixSafe.length > 0
+    ? mergeMultiSourceCatalogs([{ source: 'auraflix', items: auraflixSafe }])
+    : [];
+
+  const hgSafe = filterSafeMovies(hieugaphimP1.items);
+  const hieugaphimPool = hgSafe.length > 0
+    ? mergeMultiSourceCatalogs([{ source: 'hieugaphim', items: hgSafe }])
+    : [];
 
   const vsmovNguoncBatches: { source: SourceType; items: MovieItem[] }[] = [];
   const vsAll = [
@@ -1557,6 +1669,8 @@ export async function getMultiSourceExclusiveFeeds(): Promise<{
 
   return {
     vip4kPool: mergeMultiSourceCatalogs(vip4kBatches),
+    auraflixPool,
+    hieugaphimPool,
     vsmovNguoncPool: mergeMultiSourceCatalogs(vsmovNguoncBatches),
     chinaAsiaPool: chinaRes?.data?.items || [],
   };
@@ -1609,6 +1723,73 @@ export async function getMoviesByType(type: string, page: number = 1): Promise<M
     return getLatestMovies(page);
   }
 
+  // Dedicated single-source browse pages: Kho AuraFlix VIP, Kho HieuGaPhim AI, Kho Film4K Ultra HD
+  if (type === 'kho-auraflix') {
+    const res = await fetchAuraflixCatalogPage({ page, limit: 24 });
+    const safe = filterSafeMovies(res.items);
+    const merged = mergeMultiSourceCatalogs([{ source: 'auraflix', items: safe }]);
+    return {
+      status: 'success',
+      msg: 'success',
+      data: {
+        titlePage: 'Kho Phim AuraFlix VIP (ViCDN FHD)',
+        items: merged,
+        params: {
+          pagination: {
+            totalItems: res.total || merged.length,
+            totalItemsPerPage: 24,
+            currentPage: page,
+            pageRanges: res.totalPages || 1,
+          },
+        },
+      },
+    };
+  }
+
+  if (type === 'kho-hieugaphim') {
+    const res = await fetchHieugaphimCatalog({ page, limit: 36, includeExploreBacking: true, timeoutMs: 5200 });
+    const safe = filterSafeMovies(res.items).slice(0, 24);
+    const merged = mergeMultiSourceCatalogs([{ source: 'hieugaphim', items: safe }]);
+    return {
+      status: 'success',
+      msg: 'success',
+      data: {
+        titlePage: 'Kho HieuGaPhim • Thuyết Minh AI Studio',
+        items: merged,
+        params: {
+          pagination: {
+            totalItems: res.total || merged.length,
+            totalItemsPerPage: 24,
+            currentPage: page,
+            pageRanges: res.totalPages || 1,
+          },
+        },
+      },
+    };
+  }
+
+  if (type === 'kho-film4k') {
+    const res = await fetchFiml4kCatalog({ page, limit: 24, timeoutMs: 4200 });
+    const safe = filterSafeMovies(res.items);
+    const merged = mergeMultiSourceCatalogs([{ source: 'film4k', items: safe }]);
+    return {
+      status: 'success',
+      msg: 'success',
+      data: {
+        titlePage: 'Kho Phim Film4K Ultra HD',
+        items: merged,
+        params: {
+          pagination: {
+            totalItems: res.total || merged.length,
+            totalItemsPerPage: 24,
+            currentPage: page,
+            pageRanges: res.totalPages || 1,
+          },
+        },
+      },
+    };
+  }
+
   const titleMap: Record<string, string> = {
     'phim-bo': 'Phim Bộ',
     'phim-le': 'Phim Lẻ',
@@ -1645,7 +1826,20 @@ export async function getMoviesByType(type: string, page: number = 1): Promise<M
       ? `https://api.phimhay.lat/api/movie/filterV2?page=${page}&limit=24`
       : null;
 
-  const [kkData, nguoncData, vsmovData, phimhayData, film4kData] = await Promise.all([
+  const film4kTypePromise =
+    type === 'tv-shows'
+      ? Promise.resolve({ items: [] as MovieItem[], total: 0, totalPages: 1, more: false })
+      : fetchFiml4kCatalog({
+          category: type,
+          page,
+          limit: 24,
+          type: type === 'phim-le' ? 'movie' : type === 'phim-bo' ? 'tv' : '',
+          genre: type === 'hoat-hinh' ? 'hoat-hinh' : '',
+          dubOnly: type === 'phim-thuyet-minh' || type === 'phim-long-tieng',
+          timeoutMs: 3600,
+        });
+
+  const [kkData, nguoncData, vsmovData, phimhayData, film4kRes, auraflixItems, hieugaphimRes] = await Promise.all([
     fetchRaw<any>(`https://phimapi.com/v1/api/danh-sach/${type}?page=${page}&limit=24`, 180, 3200),
     nguoncUrl ? fetchRaw<any>(nguoncUrl, 180, 3200) : Promise.resolve(null),
     vsmovUrl ? fetchRaw<any>(vsmovUrl, 180, 3400) : Promise.resolve(null),
@@ -1655,14 +1849,16 @@ export async function getMoviesByType(type: string, page: number = 1): Promise<M
           Origin: 'https://phimhay.lat',
         })
       : Promise.resolve(null),
-    page <= 3
-      ? fetchRaw<any>(
-          `https://fiml4k.fun/api/home?page=${page}`,
-          180,
-          3600,
-          { Referer: 'https://fiml4k.fun/', Origin: 'https://fiml4k.fun' }
-        )
-      : Promise.resolve(null),
+    film4kTypePromise,
+    fetchAuraflixCatalog({ type, page, limit: 24, excludeAnime: type !== 'hoat-hinh' }),
+    fetchHieugaphimCatalog({
+      type: type === 'phim-le' || type === 'phim-bo' || type === 'hoat-hinh' || type === 'tv-shows' ? type : '',
+      category: type,
+      page,
+      limit: 20,
+      includeExploreBacking: false,
+      timeoutMs: 3600,
+    }),
   ]);
 
   const filterByAudioIfNeeded = (list: MovieItem[]): MovieItem[] => {
@@ -1677,6 +1873,25 @@ export async function getMoviesByType(type: string, page: number = 1): Promise<M
 
   const batches: { source: SourceType; items: MovieItem[] }[] = [];
 
+  if (film4kRes.items.length > 0) {
+    const f4kItems =
+      type === 'phim-vietsub' ? filterByAudioIfNeeded(filterSafeMovies(film4kRes.items)) : filterSafeMovies(film4kRes.items);
+    if (f4kItems.length > 0) {
+      batches.push({ source: 'film4k', items: f4kItems });
+    }
+  }
+  if (auraflixItems.length > 0) {
+    const afItems = filterByAudioIfNeeded(filterSafeMovies(auraflixItems));
+    if (afItems.length > 0) {
+      batches.push({ source: 'auraflix', items: afItems });
+    }
+  }
+  if (hieugaphimRes.items.length > 0) {
+    const hgItems = filterByAudioIfNeeded(filterSafeMovies(hieugaphimRes.items));
+    if (hgItems.length > 0) {
+      batches.push({ source: 'hieugaphim', items: hgItems });
+    }
+  }
   if (Array.isArray(nguoncData?.items) && nguoncData.items.length > 0) {
     const items = filterByAudioIfNeeded(filterSafeMovies(nguoncData.items.map(normalizeNguonCItem)));
     if (items.length > 0) batches.push({ source: 'nguonc', items });
@@ -1688,23 +1903,6 @@ export async function getMoviesByType(type: string, page: number = 1): Promise<M
   if (Array.isArray(phimhayData?.result?.items) && phimhayData.result.items.length > 0) {
     const items = filterByAudioIfNeeded(filterSafeMovies(phimhayData.result.items.map(normalizePhimHayItem)));
     if (items.length > 0) batches.push({ source: 'phimhayvip', items });
-  }
-  if (Array.isArray(film4kData?.list) && film4kData.list.length > 0) {
-    let f4kItems = filterSafeMovies(film4kData.list.map(normalizeFilm4kListItem));
-    if (type === 'phim-bo') f4kItems = f4kItems.filter((m) => m.type === 'series');
-    else if (type === 'phim-le') f4kItems = f4kItems.filter((m) => m.type === 'single');
-    else if (type === 'hoat-hinh') {
-      f4kItems = f4kItems.filter((m) =>
-        (m.category || []).some((c) => /hoat-hinh|animation|anime/i.test(`${c.slug} ${c.name}`))
-      );
-    } else if (isAudioFilter) {
-      f4kItems = filterByAudioIfNeeded(f4kItems);
-    } else if (type === 'tv-shows') {
-      f4kItems = [];
-    }
-    if (f4kItems.length > 0) {
-      batches.push({ source: 'film4k', items: f4kItems });
-    }
   }
   if (Array.isArray(kkData?.data?.items) && kkData.data.items.length > 0) {
     let items = filterSafeMovies(kkData.data.items.map(normalizeKKItem));
@@ -1755,7 +1953,7 @@ export async function getMoviesByGenre(genreSlug: string, page: number = 1): Pro
     return null;
   }
 
-  const [kkData, nguoncData, vsmovData, phimhayData, film4kData] = await Promise.all([
+  const [kkData, nguoncData, vsmovData, phimhayData, film4kRes, auraflixItems, hieugaphimRes] = await Promise.all([
     fetchRaw<any>(`https://phimapi.com/v1/api/the-loai/${genreSlug}?page=${page}&limit=24`, 180, 3200),
     fetchRaw<any>(`https://phim.nguonc.com/api/films/the-loai/${genreSlug}?page=${page}`, 180, 3200),
     fetchRaw<any>(`https://vsmov.com/api/the-loai/${genreSlug}?page=${page}`, 180, 3400),
@@ -1765,15 +1963,21 @@ export async function getMoviesByGenre(genreSlug: string, page: number = 1): Pro
       3400,
       { Referer: 'https://phimhay.lat/', Origin: 'https://phimhay.lat' }
     ),
-    page <= 2
-      ? fetchRaw<any>(`https://fiml4k.fun/api/home?page=${page}`, 180, 3600, {
-          Referer: 'https://fiml4k.fun/',
-          Origin: 'https://fiml4k.fun',
-        })
-      : Promise.resolve(null),
+    fetchFiml4kCatalog({ genre: genreSlug, page, limit: 24, timeoutMs: 3600 }),
+    fetchAuraflixCatalog({ genre: genreSlug, page, limit: 24, excludeAnime: genreSlug !== 'anime' && genreSlug !== 'hoat-hinh' }),
+    fetchHieugaphimCatalog({ cat: genreSlug, page, limit: 20, includeExploreBacking: false, timeoutMs: 3600 }),
   ]);
 
   const batches: { source: SourceType; items: MovieItem[] }[] = [];
+  if (film4kRes.items.length > 0) {
+    batches.push({ source: 'film4k', items: filterSafeMovies(film4kRes.items) });
+  }
+  if (auraflixItems.length > 0) {
+    batches.push({ source: 'auraflix', items: filterSafeMovies(auraflixItems) });
+  }
+  if (hieugaphimRes.items.length > 0) {
+    batches.push({ source: 'hieugaphim', items: filterSafeMovies(hieugaphimRes.items) });
+  }
   if (Array.isArray(nguoncData?.items) && nguoncData.items.length > 0) {
     batches.push({ source: 'nguonc', items: filterSafeMovies(nguoncData.items.map(normalizeNguonCItem)) });
   }
@@ -1782,15 +1986,6 @@ export async function getMoviesByGenre(genreSlug: string, page: number = 1): Pro
   }
   if (Array.isArray(phimhayData?.result?.items) && phimhayData.result.items.length > 0) {
     batches.push({ source: 'phimhayvip', items: filterSafeMovies(phimhayData.result.items.map(normalizePhimHayItem)) });
-  }
-  if (Array.isArray(film4kData?.list) && film4kData.list.length > 0) {
-    const normGenre = genreSlug.replace(/-/g, ' ').toLowerCase();
-    const f4kGenreItems = filterSafeMovies(film4kData.list.map(normalizeFilm4kListItem)).filter((m) =>
-      (m.category || []).some((c) => c.slug.includes(normGenre) || normGenre.includes(c.slug))
-    );
-    if (f4kGenreItems.length > 0) {
-      batches.push({ source: 'film4k', items: f4kGenreItems });
-    }
   }
   if (Array.isArray(kkData?.data?.items) && kkData.data.items.length > 0) {
     batches.push({ source: 'kkphim', items: filterSafeMovies(kkData.data.items.map(normalizeKKItem)) });
@@ -1803,11 +1998,12 @@ export async function getMoviesByGenre(genreSlug: string, page: number = 1): Pro
   const totalItems = Math.max(
     kkPag?.totalItems || 0,
     nguoncData?.paginate?.total_items || 0,
+    film4kRes.total || 0,
     merged.length * 10
   );
   const totalPages = Math.max(
     1,
-    kkPag?.totalPages || kkPag?.pageRanges || Math.ceil(totalItems / 24)
+    kkPag?.totalPages || kkPag?.pageRanges || film4kRes.totalPages || Math.ceil(totalItems / 24)
   );
 
   return {
@@ -1829,10 +2025,10 @@ export async function getMoviesByGenre(genreSlug: string, page: number = 1): Pro
 }
 
 /**
- * 4. Get Movies By Country — Multi-Source Union Sync (NguonC + VSMOV + PhimHay VIP + Film4K + KKPhim)
+ * 4. Get Movies By Country — Multi-Source Union Sync (Film4K + AuraFlix + NguonC + VSMOV + PhimHay VIP + KKPhim)
  */
 export async function getMoviesByCountry(countrySlug: string, page: number = 1): Promise<MovieListResponse | null> {
-  const [kkData, nguoncData, vsmovData, phimhayData, film4kData] = await Promise.all([
+  const [kkData, nguoncData, vsmovData, phimhayData, film4kRes, auraflixItems, hieugaphimRes] = await Promise.all([
     fetchRaw<any>(`https://phimapi.com/v1/api/quoc-gia/${countrySlug}?page=${page}&limit=24`, 180, 3200),
     fetchRaw<any>(`https://phim.nguonc.com/api/films/quoc-gia/${countrySlug}?page=${page}`, 180, 3200),
     fetchRaw<any>(`https://vsmov.com/api/quoc-gia/${countrySlug}?page=${page}`, 180, 3400),
@@ -1842,15 +2038,21 @@ export async function getMoviesByCountry(countrySlug: string, page: number = 1):
       3400,
       { Referer: 'https://phimhay.lat/', Origin: 'https://phimhay.lat' }
     ),
-    page <= 2
-      ? fetchRaw<any>(`https://fiml4k.fun/api/home?page=${page}`, 180, 3600, {
-          Referer: 'https://fiml4k.fun/',
-          Origin: 'https://fiml4k.fun',
-        })
-      : Promise.resolve(null),
+    fetchFiml4kCatalog({ country: countrySlug, page, limit: 24, timeoutMs: 3600 }),
+    fetchAuraflixCatalog({ country: countrySlug, page, limit: 24, excludeAnime: true }),
+    fetchHieugaphimCatalog({ country: countrySlug, page, limit: 20, includeExploreBacking: false, timeoutMs: 3600 }),
   ]);
 
   const batches: { source: SourceType; items: MovieItem[] }[] = [];
+  if (film4kRes.items.length > 0) {
+    batches.push({ source: 'film4k', items: filterSafeMovies(film4kRes.items) });
+  }
+  if (auraflixItems.length > 0) {
+    batches.push({ source: 'auraflix', items: filterSafeMovies(auraflixItems) });
+  }
+  if (hieugaphimRes.items.length > 0) {
+    batches.push({ source: 'hieugaphim', items: filterSafeMovies(hieugaphimRes.items) });
+  }
   if (Array.isArray(nguoncData?.items) && nguoncData.items.length > 0) {
     batches.push({ source: 'nguonc', items: filterSafeMovies(nguoncData.items.map(normalizeNguonCItem)) });
   }
@@ -1859,14 +2061,6 @@ export async function getMoviesByCountry(countrySlug: string, page: number = 1):
   }
   if (Array.isArray(phimhayData?.result?.items) && phimhayData.result.items.length > 0) {
     batches.push({ source: 'phimhayvip', items: filterSafeMovies(phimhayData.result.items.map(normalizePhimHayItem)) });
-  }
-  if (Array.isArray(film4kData?.list) && film4kData.list.length > 0) {
-    const f4kCountryItems = filterSafeMovies(film4kData.list.map(normalizeFilm4kListItem)).filter((m) =>
-      (m.country || []).some((c) => c.slug === countrySlug)
-    );
-    if (f4kCountryItems.length > 0) {
-      batches.push({ source: 'film4k', items: f4kCountryItems });
-    }
   }
   if (Array.isArray(kkData?.data?.items) && kkData.data.items.length > 0) {
     batches.push({ source: 'kkphim', items: filterSafeMovies(kkData.data.items.map(normalizeKKItem)) });
@@ -1943,6 +2137,9 @@ export async function getMovieDetail(slug: string, source?: SourceType): Promise
           if (isAdultMovie(kkData.movie)) return null;
           kkData.movie.poster_url = getImageUrl(kkData.movie.poster_url, 'kkphim');
           kkData.movie.thumb_url = getImageUrl(kkData.movie.thumb_url, 'kkphim');
+          const { tmdbId, imdbId } = extractTmdbImdbIds(kkData.movie);
+          if (tmdbId) kkData.movie.tmdbId = tmdbId;
+          if (imdbId) kkData.movie.imdbId = imdbId;
           kkData.source = 'kkphim';
           return kkData;
         }
@@ -1957,6 +2154,9 @@ export async function getMovieDetail(slug: string, source?: SourceType): Promise
         if (isAdultMovie(raw.movie)) return null;
         raw.movie.poster_url = getImageUrl(raw.movie.poster_url, 'ophim');
         raw.movie.thumb_url = getImageUrl(raw.movie.thumb_url, 'ophim');
+        const { tmdbId, imdbId } = extractTmdbImdbIds(raw.movie);
+        if (tmdbId) raw.movie.tmdbId = tmdbId;
+        if (imdbId) raw.movie.imdbId = imdbId;
         raw.source = 'ophim';
         return raw as MovieDetailResponse;
       }
@@ -1965,9 +2165,10 @@ export async function getMovieDetail(slug: string, source?: SourceType): Promise
       const eps = item?.episodes || raw?.data?.episodes;
       if (item && Array.isArray(eps)) {
         if (isAdultMovie(item)) return null;
+        const { tmdbId, imdbId } = extractTmdbImdbIds(item);
         const normalizedEpisodes: MovieServer[] = eps
           .map((s: any) => ({
-            server_name: s.server_name || 'Vietsub #1',
+            server_name: String(s.server_name || 'Vietsub #1').replace(/\s+/g, ' ').trim(),
             server_data: (s.server_data || s.items || []).map((ep: any, idx: number) => ({
               name: ep.name || `Tập ${idx + 1}`,
               slug: ep.slug || `tap-${idx + 1}`,
@@ -1984,6 +2185,8 @@ export async function getMovieDetail(slug: string, source?: SourceType): Promise
             ...item,
             poster_url: getImageUrl(item.poster_url, 'ophim'),
             thumb_url: getImageUrl(item.thumb_url, 'ophim'),
+            ...(tmdbId ? { tmdbId } : {}),
+            ...(imdbId ? { imdbId } : {}),
           },
           episodes: normalizedEpisodes,
           source: 'ophim',
@@ -2015,6 +2218,15 @@ export async function getMovieDetail(slug: string, source?: SourceType): Promise
         const data = await fetchRaw<MovieDetailResponse>(`https://vsmov.com/api/phim/${slug}`, 300);
         if (data?.movie) {
           if (isAdultMovie(data.movie)) return null;
+          const { tmdbId, imdbId } = extractTmdbImdbIds(data.movie);
+          if (tmdbId) data.movie.tmdbId = tmdbId;
+          if (imdbId) data.movie.imdbId = imdbId;
+          if (Array.isArray(data.episodes)) {
+            data.episodes = data.episodes.map((srv) => ({
+              ...srv,
+              server_name: String(srv.server_name || 'Vietsub #1').replace(/\s+/g, ' ').trim(),
+            }));
+          }
           data.source = 'vsmov';
           return data;
         }
@@ -2048,13 +2260,24 @@ export async function getMovieDetail(slug: string, source?: SourceType): Promise
 
     const attachKnownSources = (detail: MovieDetailResponse | null): MovieDetailResponse | null => {
       if (!detail || !detail.movie) return detail;
-      const rec = _slugSourceMap.get(slug.toLowerCase().trim());
-      if (rec && rec.sources.length > 0) {
-        const merged = Array.from(
-          new Set([...rec.sources, ...(detail.source ? [detail.source] : [])])
-        ) as SourceType[];
-        detail.movie.sources = merged;
-        detail.movie.sourceCount = merged.length;
+      const extracted = extractTmdbImdbIds(detail.movie);
+      if (extracted.tmdbId && !detail.movie.tmdbId) detail.movie.tmdbId = extracted.tmdbId;
+      if (extracted.imdbId && !detail.movie.imdbId) detail.movie.imdbId = extracted.imdbId;
+
+      const rec =
+        _slugSourceMap.get(slug.toLowerCase().trim()) ||
+        (detail.movie.tmdbId ? _slugSourceMap.get(`tmdb:${detail.movie.tmdbId}`) : undefined) ||
+        (detail.movie.imdbId ? _slugSourceMap.get(`imdb:${detail.movie.imdbId.toLowerCase()}`) : undefined);
+      if (rec) {
+        if (rec.tmdbId && !detail.movie.tmdbId) detail.movie.tmdbId = rec.tmdbId;
+        if (rec.imdbId && !detail.movie.imdbId) detail.movie.imdbId = rec.imdbId;
+        if (rec.sources.length > 0) {
+          const merged = Array.from(
+            new Set([...rec.sources, ...(detail.source ? [detail.source] : [])])
+          ) as SourceType[];
+          detail.movie.sources = merged;
+          detail.movie.sourceCount = merged.length;
+        }
       } else if (detail.source) {
         detail.movie.sources = [detail.source];
         detail.movie.sourceCount = 1;
@@ -2063,11 +2286,23 @@ export async function getMovieDetail(slug: string, source?: SourceType): Promise
     };
 
     const buildSyntheticDetailFromSource = async (
-      src: 'phimhayvip' | 'film4k' | 'phimhd' | 'hieugaphim',
+      src: 'phimhayvip' | 'film4k' | 'phimhd' | 'hieugaphim' | 'auraflix',
       rec?: SlugSourceRecord
     ): Promise<MovieDetailResponse | null> => {
       try {
         const targetSlug = rec?.sourceSlugs?.[src] || slug;
+        if (src === 'film4k') {
+          const fullF4k = await fetchFiml4kDetailResponse(targetSlug);
+          if (fullF4k && fullF4k.episodes.length > 0) {
+            return attachKnownSources({ ...fullF4k, source: 'film4k' });
+          }
+        }
+        if (src === 'auraflix') {
+          const fullAf = await fetchAuraflixDetailResponse(targetSlug);
+          if (fullAf && fullAf.episodes.length > 0) {
+            return attachKnownSources({ ...fullAf, source: 'auraflix' });
+          }
+        }
         const epsRes = await fetchEpisodesFromSource(targetSlug, src, {
           title: rec?.title,
           originName: rec?.originName,
@@ -2131,6 +2366,12 @@ export async function getMovieDetail(slug: string, source?: SourceType): Promise
       if (knownRec.sources.includes('film4k')) {
         fastTasks.push(buildSyntheticDetailFromSource('film4k', knownRec));
       }
+      if (knownRec.sources.includes('auraflix')) {
+        fastTasks.push(buildSyntheticDetailFromSource('auraflix', knownRec));
+      }
+      if (knownRec.sources.includes('hieugaphim')) {
+        fastTasks.push(buildSyntheticDetailFromSource('hieugaphim', knownRec));
+      }
       if (knownRec.sources.includes('phimhayvip')) {
         fastTasks.push(buildSyntheticDetailFromSource('phimhayvip', knownRec));
       }
@@ -2145,8 +2386,13 @@ export async function getMovieDetail(slug: string, source?: SourceType): Promise
       }
     }
 
+    // Direct AuraFlix ViCDN slug routing (e.g. tv-345233-1, mv-12345, movie-12345)
+    if (/^(?:tv|mv|movie)-\d+/i.test(slug)) {
+      const afDirect = await fetchAuraflixDetailResponse(slug);
+      if (hasPlayableEpisodes(afDirect)) return attachKnownSources(afDirect);
+    }
+
     // Standard auto mode: race KKPhim (direct HLS primary) + VSMOV + NguonC in parallel
-    // Resolves immediately (~80ms) as soon as KKPhim responds with episodes, or falls back in parallel without sequential wait!
     const kkPromise = fetchKKPhim();
     const vsPromise = fetchVsmov();
     const ncPromise = fetchNguonC();
@@ -2158,10 +2404,16 @@ export async function getMovieDetail(slug: string, source?: SourceType): Promise
     if (hasPlayableEpisodes(vsRes)) return attachKnownSources(vsRes);
     if (hasPlayableEpisodes(ncRes)) return attachKnownSources(ncRes);
 
-    const ophimRes = await fetchOPhim();
+    const [ophimRes, f4kDirectRes, afFallbackRes] = await Promise.all([
+      fetchOPhim(),
+      fetchFiml4kDetailResponse(slug).catch(() => null),
+      fetchAuraflixDetailResponse(slug).catch(() => null),
+    ]);
+    if (hasPlayableEpisodes(f4kDirectRes)) return attachKnownSources(f4kDirectRes);
+    if (hasPlayableEpisodes(afFallbackRes)) return attachKnownSources(afFallbackRes);
     if (hasPlayableEpisodes(ophimRes)) return attachKnownSources(ophimRes);
 
-    return attachKnownSources(kkRes || vsRes || ncRes || ophimRes || null);
+    return attachKnownSources(kkRes || vsRes || ncRes || f4kDirectRes || afFallbackRes || ophimRes || null);
   };
 
   const promise = runFetch()
@@ -2205,44 +2457,47 @@ export async function searchMovies(keyword: string, limit: number = 24, page: nu
     };
   }
 
-  // Multi-source parallel search across KKPhim + NguonC + PhimHay VIP + Film4K
-  const [kkData, nguoncData, phimhayData, film4kData] = await Promise.all([
+  // Multi-source parallel search across KKPhim + Film4K + AuraFlix VIP + HieuGaPhim + NguonC + PhimHay VIP
+  const [kkData, nguoncData, phimhayData, film4kItems, auraflixItems, hieugaphimItems] = await Promise.all([
     fetchRaw<MovieListResponse>(
       `https://phimapi.com/v1/api/tim-kiem?keyword=${encodeURIComponent(keyword)}&limit=${limit}&page=${page}`,
       60,
-      2200
+      2400
     ),
     fetchRaw<any>(
       `https://phim.nguonc.com/api/films/search?keyword=${encodeURIComponent(keyword)}&page=${page}`,
       60,
-      1800
+      2000
     ),
     fetchRaw<any>(
       `https://api.phimhay.lat/api/movie/filterV2?q=${encodeURIComponent(keyword)}&page=${page}&limit=${Math.min(limit, 16)}`,
       60,
-      1800,
+      2000,
       { Referer: 'https://phimhay.lat/', Origin: 'https://phimhay.lat' }
     ),
-    fetchRaw<any>(
-      `https://fiml4k.fun/api/home?q=${encodeURIComponent(keyword)}&page=1`,
-      60,
-      1800,
-      { Referer: 'https://fiml4k.fun/', Origin: 'https://fiml4k.fun' }
-    ),
+    searchFiml4kMovies(keyword, 24, page, 3200),
+    searchAuraflixMovies(keyword, 20),
+    searchHieugaphim(keyword, 18, page, 3200),
   ]);
 
   const batches: { source: SourceType; items: MovieItem[] }[] = [];
   if (Array.isArray(kkData?.data?.items) && kkData.data.items.length > 0) {
     batches.push({ source: 'kkphim', items: filterSafeMovies(kkData.data.items.map(normalizeKKItem)) });
   }
+  if (film4kItems.length > 0) {
+    batches.push({ source: 'film4k', items: filterSafeMovies(film4kItems) });
+  }
+  if (auraflixItems.length > 0) {
+    batches.push({ source: 'auraflix', items: filterSafeMovies(auraflixItems) });
+  }
+  if (hieugaphimItems.length > 0) {
+    batches.push({ source: 'hieugaphim', items: filterSafeMovies(hieugaphimItems) });
+  }
   if (Array.isArray(nguoncData?.items) && nguoncData.items.length > 0) {
     batches.push({ source: 'nguonc', items: filterSafeMovies(nguoncData.items.map(normalizeNguonCItem)) });
   }
   if (Array.isArray(phimhayData?.result?.items) && phimhayData.result.items.length > 0) {
     batches.push({ source: 'phimhayvip', items: filterSafeMovies(phimhayData.result.items.map(normalizePhimHayItem)) });
-  }
-  if (Array.isArray(film4kData?.list) && film4kData.list.length > 0) {
-    batches.push({ source: 'film4k', items: filterSafeMovies(film4kData.list.map(normalizeFilm4kListItem)) });
   }
 
   const merged = mergeMultiSourceCatalogs(batches);
@@ -2292,12 +2547,6 @@ function extractYearFromString(text: string): number {
   return m ? parseInt(m[1], 10) : 0;
 }
 
-function toAbsoluteFilm4kUrl(url: string): string {
-  if (!url) return '';
-  if (url.startsWith('http://') || url.startsWith('https://')) return url;
-  return `https://film4k.net${url.startsWith('/') ? '' : '/'}${url}`;
-}
-
 async function fetchJsonWithHeaders(
   url: string,
   headers: Record<string, string> = {},
@@ -2332,6 +2581,8 @@ export interface SourceFetchOptions {
   mediaType?: 'movie' | 'series';
   episode?: string;
   videoId?: string;
+  tmdbId?: string;
+  imdbId?: string;
   warmup?: boolean;
 }
 
@@ -2903,145 +3154,8 @@ async function fetchHieuGaPhimEpisodes(
 }
 
 /**
- * Adapter 2: Film4k (film4k.net/api/watch/{slug} + fuzzy search via /api/home?q=...)
+ * Adapter 2: Film4K handled via upgraded `@/lib/fiml4k` (https://fiml4k.fun)
  */
-async function fetchFilm4kEpisodes(
-  slug: string,
-  opts?: SourceFetchOptions
-): Promise<MovieServer[]> {
-  const parseFilm4kWatchPayload = (payload: any): MovieServer[] => {
-    if (!payload?.movie) return [];
-    const m = payload.movie;
-    const movieName = m.title?.vi || m.title?.en || slug;
-    const maxRes = m.maxRes ? ` ${m.maxRes}` : ' 4K/HD';
-    const langTag = m.viDub ? 'Thuyết Minh' : m.viSubs ? 'Vietsub' : 'HD';
-
-    if (Array.isArray(payload.episodes) && payload.episodes.length > 0) {
-      const seasons = new Set(payload.episodes.map((ep: any) => ep.season || 1));
-      const multiSeason = seasons.size > 1;
-      const serverMap = new Map<string, MovieServer['server_data']>();
-
-      for (const ep of payload.episodes) {
-        const epNum = ep.episode ?? 1;
-        const seasonNum = ep.season ?? 1;
-        const epLabel = multiSeason ? `S${seasonNum} - Tập ${epNum}` : `Tập ${epNum}`;
-        const epSlug = multiSeason ? `s${seasonNum}-tap-${epNum}` : `tap-${epNum}`;
-        const srcs = Array.isArray(ep.sources) ? ep.sources : [];
-
-        for (let sIdx = 0; sIdx < srcs.length; sIdx++) {
-          const src = srcs[sIdx];
-          if (!src?.url) continue;
-          const fullUrl = toAbsoluteFilm4kUrl(src.url);
-          const isM3u8 = fullUrl.includes('.m3u8') || fullUrl.includes('/api/hls/');
-          const sName = `Film4k ${src.label || `Server ${sIdx + 1}`} (${langTag})`;
-          if (!serverMap.has(sName)) serverMap.set(sName, []);
-          serverMap.get(sName)!.push({
-            name: epLabel,
-            slug: epSlug,
-            filename: `${movieName} - ${epLabel}`,
-            link_embed: isM3u8 ? '' : fullUrl,
-            link_m3u8: isM3u8 ? fullUrl : '',
-          });
-        }
-      }
-
-      const servers: MovieServer[] = [];
-      serverMap.forEach((server_data, server_name) => {
-        if (server_data.length > 0) servers.push({ server_name, server_data });
-      });
-      if (servers.length > 0) return servers;
-    }
-
-    if (typeof m.hlsUrl === 'string' && m.hlsUrl.trim()) {
-      const fullHls = toAbsoluteFilm4kUrl(m.hlsUrl.trim());
-      return [
-        {
-          server_name: `Film4k${maxRes} (${langTag})`,
-          server_data: [
-            {
-              name: 'Full',
-              slug: 'full',
-              filename: `${movieName} - Full`,
-              link_embed: '',
-              link_m3u8: fullHls,
-            },
-          ],
-        },
-      ];
-    }
-
-    return [];
-  };
-
-  const directData = await fetchJsonWithHeaders(
-    `https://film4k.net/api/watch/${encodeURIComponent(slug)}`,
-    { Referer: 'https://film4k.net/' },
-    5500
-  );
-  const directServers = parseFilm4kWatchPayload(directData);
-  if (directServers.length > 0) return directServers;
-
-  const queries = Array.from(
-    new Set(
-      [opts?.originName, opts?.title, slug.replace(/-/g, ' ')]
-        .map((q) => (q || '').trim())
-        .filter((q) => q.length >= 2)
-    )
-  ).slice(0, 2);
-
-  for (const query of queries) {
-    const searchData = await fetchJsonWithHeaders(
-      `https://film4k.net/api/home?q=${encodeURIComponent(query)}`,
-      { Referer: 'https://film4k.net/' },
-      5500
-    );
-    const list: any[] = Array.isArray(searchData?.list) ? searchData.list : [];
-    if (list.length === 0) continue;
-
-    const targetNorm = normalizeMatchText(query);
-    const targetTokens = targetNorm.split(' ').filter((t) => t.length > 1);
-
-    let bestItem: any = null;
-    let bestScore = 0;
-
-    for (const item of list.slice(0, 12)) {
-      const candidates = [item.title?.en, item.title?.vi, item.slug]
-        .filter(Boolean)
-        .map((c: string) => normalizeMatchText(c));
-
-      let score = 0;
-      for (const cand of candidates) {
-        if (cand === targetNorm) {
-          score = Math.max(score, 100);
-        } else if (cand.includes(targetNorm) || targetNorm.includes(cand)) {
-          score = Math.max(score, 75);
-        } else if (targetTokens.length > 0) {
-          const candWords = new Set(cand.split(' '));
-          const hits = targetTokens.filter((t) => candWords.has(t)).length;
-          const ratio = hits / Math.max(targetTokens.length, candWords.size);
-          score = Math.max(score, Math.round(ratio * 70));
-        }
-      }
-
-      if (score > bestScore) {
-        bestScore = score;
-        bestItem = item;
-      }
-    }
-
-    if (bestItem?.slug && bestScore >= 55) {
-      const matchedWatch = await fetchJsonWithHeaders(
-        `https://film4k.net/api/watch/${encodeURIComponent(bestItem.slug)}`,
-        { Referer: 'https://film4k.net/' },
-        5500
-      );
-      const matchedServers = parseFilm4kWatchPayload(matchedWatch);
-      if (matchedServers.length > 0) return matchedServers;
-    }
-  }
-
-  return [];
-}
 
 /**
  * Adapter 3: PhimHay CMS (https://api.phimhay.lat)
@@ -3791,6 +3905,316 @@ async function fetchPhimHdEpisodes(
 }
 
 /**
+ * Cross-source candidate slug builder & TMDB/IMDb/Title+Year verification helpers
+ * Ensures KKPhim, OPhim, VSMOV, and NguonC ALWAYS match movies opened from any catalog (Film4K, AuraFlix, HieuGaPhim, etc.)
+ */
+function buildCandidateSlugsForClassicSource(
+  slug: string,
+  source: 'kkphim' | 'ophim' | 'vsmov' | 'nguonc',
+  opts?: SourceFetchOptions
+): string[] {
+  const out: string[] = [];
+  const push = (val?: string) => {
+    const clean = String(val || '').trim().toLowerCase();
+    if (clean && /^[a-z0-9][a-z0-9_-]{0,180}$/.test(clean) && !out.includes(clean)) {
+      out.push(clean);
+    }
+  };
+
+  // 1. Exact per-source slug recorded during catalog merge or TMDB/IMDb lookup
+  const rec =
+    _slugSourceMap.get(slug.toLowerCase().trim()) ||
+    (opts?.tmdbId ? _slugSourceMap.get(`tmdb:${opts.tmdbId}`) : undefined) ||
+    (opts?.imdbId ? _slugSourceMap.get(`imdb:${opts.imdbId.toLowerCase()}`) : undefined);
+  if (rec?.sourceSlugs?.[source]) {
+    push(rec.sourceSlugs[source]);
+  }
+
+  // 2. Original URL slug (skip synthetic AuraFlix/Film4K numeric IDs for classic Vietnamese slug APIs)
+  if (!/^(?:mv|tv|movie)-\d+/i.test(slug)) {
+    push(slug);
+  }
+
+  // 3. Vietnamese title slug (e.g. "Người Nhện: Khởi Đầu Mới" -> "nguoi-nhen-khoi-dau-moi")
+  const titleSlug = opts?.title ? slugifyText(opts.title) : '';
+  push(titleSlug);
+  if (titleSlug && opts?.year) {
+    push(`${titleSlug}-${opts.year}`);
+  }
+
+  // 4. Origin title slug (e.g. "spider-man-brand-new-day")
+  const originSlug = opts?.originName ? slugifyText(opts.originName) : '';
+  push(originSlug);
+
+  return out;
+}
+
+function scoreClassicCandidateMatch(
+  cand: {
+    name?: string;
+    origin_name?: string;
+    original_name?: string;
+    year?: number | string;
+    type?: string;
+    tmdb?: { id?: string | number };
+    imdb?: { id?: string };
+    tmdbId?: string;
+    imdbId?: string;
+  },
+  opts?: SourceFetchOptions
+): number {
+  if (!opts) return 100;
+  const { tmdbId: candTmdb, imdbId: candImdb } = extractTmdbImdbIds(cand);
+
+  // Deterministic ID match (TMDB or IMDb) -> instant 100% confidence
+  if (opts.tmdbId && candTmdb && opts.tmdbId === candTmdb) return 1000;
+  if (opts.imdbId && candImdb && opts.imdbId.toLowerCase() === candImdb.toLowerCase()) return 1000;
+  // Conflicting TMDB/IMDb ID -> hard reject
+  if (opts.tmdbId && candTmdb && opts.tmdbId !== candTmdb) return -500;
+  if (opts.imdbId && candImdb && opts.imdbId.toLowerCase() !== candImdb.toLowerCase()) return -500;
+
+  const targetTitle = normalizeMovieTitleKey(opts.title);
+  const targetOrigin = normalizeMovieTitleKey(opts.originName);
+  const candTitle = normalizeMovieTitleKey(cand.name);
+  const candOrigin = normalizeMovieTitleKey(cand.origin_name || cand.original_name);
+
+  let score = 0;
+  const comparePair = (a: string, b: string) => {
+    if (!a || !b) return 0;
+    if (a === b) return 140;
+    if (a.length >= 6 && b.length >= 6 && (a.includes(b) || b.includes(a))) {
+      const ratio = Math.min(a.length, b.length) / Math.max(a.length, b.length);
+      if (ratio >= 0.72) return 110;
+    }
+    const ta = new Set(a.split(' ').filter((w) => w.length >= 2));
+    const tb = new Set(b.split(' ').filter((w) => w.length >= 2));
+    if (ta.size === 0 || tb.size === 0) return 0;
+    let inter = 0;
+    for (const w of ta) if (tb.has(w)) inter += 1;
+    const jaccard = inter / (ta.size + tb.size - inter);
+    if (jaccard >= 0.78) return 105;
+    if (jaccard >= 0.58) return 80;
+    return 0;
+  };
+
+  score = Math.max(
+    comparePair(targetTitle, candTitle),
+    comparePair(targetOrigin, candOrigin),
+    comparePair(targetTitle, candOrigin),
+    comparePair(targetOrigin, candTitle)
+  );
+
+  if (score === 0) return 0;
+
+  const candYear = Number.parseInt(String(cand.year || ''), 10);
+  if (opts.year && Number.isFinite(candYear) && candYear > 1950) {
+    const diff = Math.abs(candYear - opts.year);
+    if (diff === 0) score += 30;
+    else if (diff === 1) score += 10;
+    else if (diff >= 3) score -= 70;
+  }
+
+  if (opts.mediaType && cand.type) {
+    const candIsMovie = cand.type === 'single' || cand.type === 'movie';
+    const wantMovie = opts.mediaType === 'movie';
+    score += candIsMovie === wantMovie ? 15 : -25;
+  }
+
+  return score;
+}
+
+function buildSearchKeywordsForOpts(opts?: SourceFetchOptions): string[] {
+  const kws: string[] = [];
+  const add = (raw?: string) => {
+    const cleaned = String(raw || '').replace(/\s+/g, ' ').trim();
+    if (cleaned.length >= 2 && !kws.includes(cleaned)) kws.push(cleaned);
+  };
+  add(opts?.title);
+  add(opts?.originName);
+  // Short prefix before colon (e.g., "Người Nhện: Khởi Đầu Mới" -> "Người Nhện", "Spider-Man: Brand New Day" -> "Spider-Man")
+  if (opts?.title && opts.title.includes(':')) add(opts.title.split(':')[0]);
+  if (opts?.originName && opts.originName.includes(':')) add(opts.originName.split(':')[0]);
+  return kws.slice(0, 3);
+}
+
+function recordResolvedSourceSlug(
+  canonicalSlug: string,
+  source: SourceType,
+  resolvedSlug: string,
+  opts?: SourceFetchOptions
+): void {
+  const key = canonicalSlug.toLowerCase().trim();
+  const prev =
+    _slugSourceMap.get(key) ||
+    (opts?.tmdbId ? _slugSourceMap.get(`tmdb:${opts.tmdbId}`) : undefined) ||
+    (opts?.imdbId ? _slugSourceMap.get(`imdb:${opts.imdbId.toLowerCase()}`) : undefined);
+  const next: SlugSourceRecord = {
+    sources: Array.from(new Set([...(prev?.sources || []), source])) as SourceType[],
+    sourceSlugs: { ...(prev?.sourceSlugs || {}), [source]: resolvedSlug },
+    title: prev?.title || opts?.title,
+    originName: prev?.originName || opts?.originName,
+    year: prev?.year || opts?.year,
+    type: prev?.type || opts?.mediaType,
+    tmdbId: prev?.tmdbId || opts?.tmdbId,
+    imdbId: prev?.imdbId || opts?.imdbId,
+    expiry: Date.now() + STALE_TTL,
+  };
+  _slugSourceMap.set(key, next);
+  if (next.tmdbId) _slugSourceMap.set(`tmdb:${next.tmdbId}`, next);
+  if (next.imdbId) _slugSourceMap.set(`imdb:${next.imdbId.toLowerCase()}`, next);
+}
+
+function extractPlayableServers(episodes: any[], sourceLabel?: string): MovieServer[] {
+  if (!Array.isArray(episodes)) return [];
+  return episodes
+    .map((s: any) => ({
+      server_name: String(s?.server_name || sourceLabel || 'Vietsub #1').replace(/\s+/g, ' ').trim(),
+      server_data: (s?.server_data || s?.items || [])
+        .filter((ep: any) => ep && (ep.link_m3u8 || ep.m3u8 || ep.link_embed || ep.embed))
+        .map((ep: any, idx: number) => ({
+          name: ep.name ? String(ep.name) : `Tập ${idx + 1}`,
+          slug: String(ep.slug || `tap-${idx + 1}`),
+          filename: String(ep.filename || ep.name || `Tập ${idx + 1}`),
+          link_embed: String(ep.link_embed || ep.embed || ''),
+          link_m3u8: String(ep.link_m3u8 || ep.m3u8 || ''),
+        })),
+    }))
+    .filter((s: MovieServer) => s.server_data.length > 0);
+}
+
+async function resolveClassicSourceEpisodes(
+  slug: string,
+  source: 'kkphim' | 'vsmov' | 'nguonc',
+  opts?: SourceFetchOptions
+): Promise<{ episodes: MovieServer[]; ok: boolean }> {
+  const candidates = buildCandidateSlugsForClassicSource(slug, source, opts);
+  const directTrySlugs = candidates.slice(0, 3);
+
+  const fetchDetailBySlug = async (candSlug: string): Promise<{ movie: any; episodes: MovieServer[] } | null> => {
+    if (source === 'nguonc') {
+      const data = await fetchRaw<any>(`https://phim.nguonc.com/api/film/${encodeURIComponent(candSlug)}`, 300, 4200);
+      if (!data?.movie?.episodes || isAdultMovie(data.movie)) return null;
+      const eps: MovieServer[] = [];
+      for (const s of data.movie.episodes) {
+        const sData = (s.items || [])
+          .filter((ep: any) => ep && (ep.m3u8 || ep.embed))
+          .map((ep: any) => ({
+            name: ep.name ? (String(ep.name).startsWith('Tập') ? String(ep.name) : `Tập ${ep.name}`) : 'Full',
+            slug: String(ep.slug || `tap-${ep.name}`),
+            filename: `${data.movie.name} - ${ep.name}`,
+            link_embed: String(ep.embed || ''),
+            link_m3u8: String(ep.m3u8 || ''),
+          }));
+        if (sData.length > 0) {
+          eps.push({
+            server_name: String(s.server_name || 'Vietsub #1').replace(/\s+/g, ' ').trim(),
+            server_data: sData,
+          });
+        }
+      }
+      return eps.length > 0 ? { movie: data.movie, episodes: eps } : null;
+    }
+
+    const detail = await getMovieDetail(candSlug, source);
+    if (!detail?.movie || isAdultMovie(detail.movie)) return null;
+    const eps = extractPlayableServers(detail.episodes || []);
+    return eps.length > 0 ? { movie: detail.movie, episodes: eps } : null;
+  };
+
+  // Phase 1: Try exact/derived slugs directly in parallel (zero search overhead when slug or vi-title matches!)
+  if (directTrySlugs.length > 0) {
+    const directResults = await Promise.all(
+      directTrySlugs.map(async (cSlug) => {
+        const res = await fetchDetailBySlug(cSlug).catch(() => null);
+        return res ? { cSlug, ...res } : null;
+      })
+    );
+    for (const hit of directResults) {
+      if (!hit) continue;
+      // If hit via exact input slug and no conflicting IDs, accept immediately; otherwise verify title/ID match
+      const score = scoreClassicCandidateMatch(hit.movie, opts);
+      const exactSlugMatch = hit.cSlug === slug.toLowerCase().trim();
+      if ((exactSlugMatch && score >= 0) || score >= 80 || (!opts?.title && !opts?.originName)) {
+        recordResolvedSourceSlug(slug, source, hit.cSlug, opts);
+        return { episodes: hit.episodes, ok: true };
+      }
+    }
+  }
+
+  // Phase 2: Smart Search Fallback with TMDB / IMDb / Normalized Title + Year scoring
+  const keywords = buildSearchKeywordsForOpts(opts);
+  if (keywords.length === 0) return { episodes: [], ok: false };
+
+  const searchItems: any[] = [];
+  const seenSlugs = new Set<string>(directTrySlugs);
+
+  const runSearch = async (kw: string): Promise<any[]> => {
+    try {
+      if (source === 'kkphim') {
+        const d = await fetchRaw<any>(
+          `https://phimapi.com/v1/api/tim-kiem?keyword=${encodeURIComponent(kw)}&limit=10`,
+          300,
+          4200
+        );
+        return Array.isArray(d?.data?.items) ? d.data.items : [];
+      }
+      if (source === 'vsmov') {
+        const d = await fetchRaw<any>(
+          `https://vsmov.com/api/tim-kiem?keyword=${encodeURIComponent(kw)}&limit=10`,
+          300,
+          4200
+        );
+        return Array.isArray(d?.items) ? d.items : [];
+      }
+      const d = await fetchRaw<any>(
+        `https://phim.nguonc.com/api/films/search?keyword=${encodeURIComponent(kw)}`,
+        300,
+        4200
+      );
+      return Array.isArray(d?.items) ? d.items : [];
+    } catch {
+      return [];
+    }
+  };
+
+  const searchBatches = await Promise.all(keywords.slice(0, 2).map((kw) => runSearch(kw)));
+  for (const list of searchBatches) {
+    for (const item of list) {
+      const s = String(item?.slug || '').trim().toLowerCase();
+      if (!s || seenSlugs.has(s) || isAdultMovie(item)) continue;
+      seenSlugs.add(s);
+      searchItems.push(item);
+    }
+  }
+
+  if (searchItems.length === 0 && keywords[2]) {
+    const fallbackList = await runSearch(keywords[2]);
+    for (const item of fallbackList) {
+      const s = String(item?.slug || '').trim().toLowerCase();
+      if (!s || seenSlugs.has(s) || isAdultMovie(item)) continue;
+      seenSlugs.add(s);
+      searchItems.push(item);
+    }
+  }
+
+  const ranked = searchItems
+    .map((item) => ({ item, score: scoreClassicCandidateMatch(item, opts) }))
+    .filter((x) => x.score >= 85)
+    .sort((a, b) => b.score - a.score);
+
+  for (const cand of ranked.slice(0, 2)) {
+    const candSlug = String(cand.item.slug).trim().toLowerCase();
+    const hit = await fetchDetailBySlug(candSlug).catch(() => null);
+    if (hit && hit.episodes.length > 0) {
+      recordResolvedSourceSlug(slug, source, candSlug, opts);
+      return { episodes: hit.episodes, ok: true };
+    }
+  }
+
+  return { episodes: [], ok: false };
+}
+
+/**
  * 7. Fetch episodes from a specific source for manual stream switching (with RAM cache & in-flight deduplication)
  */
 const _sourceCache = gStore.sourceCache;
@@ -3803,7 +4227,7 @@ export async function fetchEpisodesFromSource(
   opts?: SourceFetchOptions
 ): Promise<{ episodes: MovieServer[]; ok: boolean }> {
   const canCache = !opts?.videoId;
-  const cacheKey = `${source}:${slug}:${opts?.episode || ''}`;
+  const cacheKey = `${source}:${slug}:${opts?.episode || ''}:${opts?.tmdbId || ''}`;
   if (canCache) {
     const cached = _sourceCache.get(cacheKey);
     if (cached && Date.now() < cached.expiry) {
@@ -3815,27 +4239,8 @@ export async function fetchEpisodesFromSource(
 
   const run = async (): Promise<{ episodes: MovieServer[]; ok: boolean }> => {
     try {
-      if (source === 'nguonc') {
-        const nguoncData = await fetchRaw<any>(`https://phim.nguonc.com/api/film/${slug}`, 300);
-        if (nguoncData?.movie?.episodes) {
-          if (isAdultMovie(nguoncData.movie)) return { episodes: [], ok: false };
-          const episodes: MovieServer[] = [];
-          for (const s of nguoncData.movie.episodes) {
-            const sData = (s.items || []).map((ep: any) => ({
-              name: ep.name ? (ep.name.startsWith('Tập') ? ep.name : `Tập ${ep.name}`) : 'Full',
-              slug: ep.slug || `tap-${ep.name}`,
-              filename: `${nguoncData.movie.name} - ${ep.name}`,
-              link_embed: ep.embed || '',
-              link_m3u8: ep.m3u8 || '',
-            }));
-            episodes.push({
-              server_name: s.server_name || 'Vietsub #1',
-              server_data: sData,
-            });
-          }
-          return { episodes, ok: episodes.length > 0 };
-        }
-        return { episodes: [], ok: false };
+      if (source === 'kkphim' || source === 'vsmov' || source === 'nguonc') {
+        return await resolveClassicSourceEpisodes(slug, source, opts);
       }
 
       if (source === 'hieugaphim') {
@@ -3845,6 +4250,11 @@ export async function fetchEpisodesFromSource(
 
       if (source === 'film4k') {
         const episodes = await fetchFiml4kEpisodesForWatch(slug, opts);
+        return { episodes, ok: episodes.length > 0 };
+      }
+
+      if (source === 'auraflix') {
+        const episodes = await fetchAuraflixEpisodesForWatch(slug, opts);
         return { episodes, ok: episodes.length > 0 };
       }
 
@@ -3859,19 +4269,25 @@ export async function fetchEpisodesFromSource(
       }
 
       if (source === 'ophim') {
-        // 1. Try authentic OPhim origin endpoints first (ophim1.com root, /v1/api, ophim.live)
-        const directDetail = await getMovieDetail(slug, 'ophim');
-        if (directDetail && directDetail.episodes && directDetail.episodes.length > 0) {
-          if (isAdultMovie(directDetail.movie)) return { episodes: [], ok: false };
-          return { episodes: directDetail.episodes, ok: true };
+        // 1. Try authentic OPhim origin endpoints across exact & Vietnamese title candidate slugs
+        const ophimCandidates = buildCandidateSlugsForClassicSource(slug, 'ophim', opts).slice(0, 2);
+        for (const candSlug of ophimCandidates) {
+          const directDetail = await getMovieDetail(candSlug, 'ophim');
+          if (directDetail && directDetail.episodes && directDetail.episodes.length > 0) {
+            if (isAdultMovie(directDetail.movie)) return { episodes: [], ok: false };
+            const score = scoreClassicCandidateMatch(directDetail.movie, opts);
+            if (candSlug === slug.toLowerCase().trim() || score >= 80 || (!opts?.title && !opts?.originName)) {
+              recordResolvedSourceSlug(slug, 'ophim', candSlug, opts);
+              return { episodes: directDetail.episodes, ok: true };
+            }
+          }
         }
 
-        // 2. When ophim1.com origin is temporarily stopped, fall back to live OPhim-format HLS mirror
-        const mirrorDetail =
-          (await getMovieDetail(slug, 'vsmov')) || (await getMovieDetail(slug, 'kkphim'));
-        if (mirrorDetail && mirrorDetail.episodes && mirrorDetail.episodes.length > 0) {
-          if (isAdultMovie(mirrorDetail.movie)) return { episodes: [], ok: false };
-          const mirrored: MovieServer[] = mirrorDetail.episodes
+        // 2. When ophim1.com origin is temporarily stopped, fall back via TMDB/title-matched KKPhim / VSMOV HLS mirror
+        const kkMirror = await resolveClassicSourceEpisodes(slug, 'kkphim', opts);
+        const mirrorSource = kkMirror.ok ? kkMirror : await resolveClassicSourceEpisodes(slug, 'vsmov', opts);
+        if (mirrorSource.ok && mirrorSource.episodes.length > 0) {
+          const mirrored: MovieServer[] = mirrorSource.episodes
             .map((srv) => ({
               server_name: `OPhim Mirror (${srv.server_name || 'HLS'})`,
               server_data: (srv.server_data || []).filter((ep) => ep.link_m3u8 || ep.link_embed),

@@ -235,23 +235,23 @@ export default function ExoWebPlayer({
           return;
         }
 
-        // ExoPlayer-style 2026 adaptive low-latency streaming profile
+        // ExoPlayer-style 2026 adaptive low-latency streaming profile (tuned for 4K 20s segments & CDN bursts)
         player.configure({
           streaming: {
-            bufferingGoal: 14,
-            rebufferingGoal: 1.0,
-            bufferBehind: 20,
+            bufferingGoal: 24,
+            rebufferingGoal: 1.5,
+            bufferBehind: 25,
             jumpLargeGaps: true,
-            smallGapLimit: 0.5,
+            smallGapLimit: 2.5,
             stallEnabled: true,
             stallThreshold: 1.5,
-            stallSkip: 0.25,
+            stallSkip: 0.5,
             retryParameters: {
-              maxAttempts: 3,
-              baseDelay: 350,
-              backoffFactor: 1.5,
+              maxAttempts: 4,
+              baseDelay: 500,
+              backoffFactor: 1.8,
               fuzzFactor: 0.25,
-              timeout: 12000,
+              timeout: 35000,
             },
           },
           manifest: {
@@ -260,9 +260,9 @@ export default function ExoWebPlayer({
               ignoreImageStreamFailures: true,
             },
             retryParameters: {
-              maxAttempts: 2,
-              baseDelay: 300,
-              timeout: 10000,
+              maxAttempts: 3,
+              baseDelay: 400,
+              timeout: 15000,
             },
           },
           abr: {
@@ -318,16 +318,51 @@ export default function ExoWebPlayer({
             if (
               fn &&
               type === shaka.net.NetworkingEngine.RequestType.SEGMENT &&
-              response?.data instanceof ArrayBuffer
+              response?.data &&
+              (response.data instanceof ArrayBuffer || ArrayBuffer.isView(response.data))
             ) {
-              response.data = fn(response.data);
+              // Shaka v4 passes BufferSource (Uint8Array), not always raw ArrayBuffer
+              const rawBuf: ArrayBuffer =
+                response.data instanceof ArrayBuffer
+                  ? response.data
+                  : response.data.buffer.slice(
+                      response.data.byteOffset,
+                      response.data.byteOffset + response.data.byteLength
+                    );
+              const unwrapped = fn(rawBuf);
+              // Guard against Film4K 67-byte empty PNG placeholder segments (0 bytes after unwrap)
+              if (rawBuf.byteLength > 0 && rawBuf.byteLength <= 128 && unwrapped.byteLength === 0) {
+                throw new shaka.util.Error(
+                  shaka.util.Error.Severity.RECOVERABLE,
+                  shaka.util.Error.Category.NETWORK,
+                  shaka.util.Error.Code.BAD_HTTP_STATUS,
+                  response.uri || '',
+                  404
+                );
+              }
+              response.data = unwrapped;
             }
           });
         }
 
+        let midStreamRecoveryCount = 0;
         player.addEventListener('error', (evt: any) => {
           const detail = evt?.detail;
           if (detail?.severity === shaka.util.Error.Severity.CRITICAL) {
+            if (!destroyed && video.currentTime > 1 && midStreamRecoveryCount < 2) {
+              midStreamRecoveryCount += 1;
+              try {
+                if (detail?.category === shaka.util.Error.Category.MEDIA) {
+                  video.currentTime = video.currentTime + 1.5;
+                }
+                if (typeof player.retryStreaming === 'function') {
+                  player.retryStreaming(0.5);
+                  return;
+                }
+              } catch {
+                // Fall through to triggerFatal
+              }
+            }
             triggerFatal();
           }
         });

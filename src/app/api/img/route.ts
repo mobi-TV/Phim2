@@ -12,6 +12,10 @@ const ALLOWED_IMAGE_HOSTS = new Set([
   'image.tmdb.org',
   'www.themoviedb.org',
   'fiml4k.fun',
+  'auraflix.vip',
+  'node-img-akm-cache.onflixcdn.com',
+  'cdn.upanhlaylink.com',
+  'encrypted-tbn0.gstatic.com',
 ]);
 
 function getRefererForHost(hostname: string): string {
@@ -19,6 +23,7 @@ function getRefererForHost(hostname: string): string {
   if (hostname.includes('nguonc.com')) return 'https://phim.nguonc.com/';
   if (hostname.includes('phimhay.lat')) return 'https://phimhay.lat/';
   if (hostname.includes('fiml4k.fun')) return 'https://fiml4k.fun/';
+  if (hostname.includes('auraflix.vip') || hostname.includes('onflixcdn.com')) return 'https://auraflix.vip/';
   if (hostname.includes('ophim.live')) return 'https://ophim1.com/';
   return 'https://phimapi.com/';
 }

@@ -23,6 +23,8 @@ interface HomeSections {
   topRankMovies: MovieItem[];
   latestUnique: MovieItem[];
   vip4kUnique: MovieItem[];
+  auraflixUnique: MovieItem[];
+  hieugaphimUnique: MovieItem[];
   vsmovNguoncUnique: MovieItem[];
   dubbedUnique: MovieItem[];
   subOnlyUnique: MovieItem[];
@@ -92,7 +94,7 @@ async function buildHomeSections(): Promise<HomeSections> {
   ]);
 
   const { animeSlugs, animeTitleKeys, animeMovies: rawAnimePool } = animeCatalog;
-  const { vip4kPool, vsmovNguoncPool, chinaAsiaPool } = exclusiveFeeds;
+  const { vip4kPool, auraflixPool, hieugaphimPool, vsmovNguoncPool, chinaAsiaPool } = exclusiveFeeds;
 
   const latestPool = [
     ...(latestP1Res?.data?.items || []),
@@ -101,11 +103,13 @@ async function buildHomeSections(): Promise<HomeSections> {
   const dubbedPool = [
     ...(thuyetMinhRes?.data?.items || []),
     ...(longTiengRes?.data?.items || []),
+    ...hieugaphimPool,
     ...vip4kPool,
     ...vsmovNguoncPool,
   ].filter((m) => getMovieAudioType(m) === 'thuyet-minh');
   const subOnlyPool = [
     ...(vietsubRes?.data?.items || []),
+    ...auraflixPool,
     ...vip4kPool,
     ...vsmovNguoncPool,
   ].filter((m) => getMovieAudioType(m) === 'vietsub');
@@ -126,6 +130,8 @@ async function buildHomeSections(): Promise<HomeSections> {
   // Curate top-ranked blockbusters & chart-topping recent releases across ALL sources for Hero Billboard
   const blockbusterSources: MovieItem[][] = [
     vip4kPool,
+    auraflixPool,
+    hieugaphimPool,
     vsmovNguoncPool,
     actionPool,
     usUkPool,
@@ -406,6 +412,8 @@ async function buildHomeSections(): Promise<HomeSections> {
     topRankMovies: takeUnique([blockbusterPool, latestPool, vip4kPool, vsmovNguoncPool, koreaPool, actionPool, seriesPool], 10, 'live-action'),
     latestUnique: takeUnique([latestPool, vip4kPool, vsmovNguoncPool, seriesPool, singlePool], 20, 'live-action'),
     vip4kUnique: takeUnique([vip4kPool], 20, 'live-action'),
+    auraflixUnique: takeUnique([auraflixPool], 20, 'live-action'),
+    hieugaphimUnique: takeUnique([hieugaphimPool], 20, 'live-action'),
     vsmovNguoncUnique: takeUnique([vsmovNguoncPool], 20, 'live-action'),
     dubbedUnique: takeUnique([dubbedPool], 20, 'live-action'),
     subOnlyUnique: takeUnique([subOnlyPool], 20, 'live-action'),
@@ -485,6 +493,8 @@ export default async function HomePage() {
     topRankMovies,
     latestUnique,
     vip4kUnique,
+    auraflixUnique,
+    hieugaphimUnique,
     vsmovNguoncUnique,
     dubbedUnique,
     subOnlyUnique,
@@ -530,8 +540,26 @@ export default async function HomePage() {
         {vip4kUnique.length > 0 && (
           <NetflixRow
             title="Kho Phim 4K & PhimHay VIP Tuyển Chọn ✨"
-            viewAllLink="/danh-sach/phim-moi-cap-nhat"
+            viewAllLink="/danh-sach/kho-film4k"
             movies={vip4kUnique}
+          />
+        )}
+
+        {/* AuraFlix VIP · ViCDN FHD & AuraFlix CMS */}
+        {auraflixUnique.length > 0 && (
+          <NetflixRow
+            title="Kho Phim AuraFlix VIP • ViCDN FHD ⚡"
+            viewAllLink="/danh-sach/kho-auraflix"
+            movies={auraflixUnique}
+          />
+        )}
+
+        {/* HieuGaPhim · Thuyết Minh AI Studio */}
+        {hieugaphimUnique.length > 0 && (
+          <NetflixRow
+            title="Kho HieuGaPhim • Thuyết Minh AI Studio 🎙️"
+            viewAllLink="/danh-sach/kho-hieugaphim"
+            movies={hieugaphimUnique}
           />
         )}
 

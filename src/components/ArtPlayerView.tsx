@@ -123,20 +123,28 @@ export default function ArtPlayerView({
             const PngLoader = callbacksRef.current.createLoader?.();
             const hls = new Hls({
               ...(PngLoader ? { loader: PngLoader } : {}),
-              maxBufferLength: 12,
-              maxMaxBufferLength: 35,
-              backBufferLength: 20,
-              maxBufferSize: 45 * 1024 * 1024,
+              maxBufferLength: 24,
+              maxMaxBufferLength: 60,
+              backBufferLength: 25,
+              maxBufferSize: 80 * 1024 * 1024,
+              maxBufferHole: 2.5,
               enableWorker: true,
               lowLatencyMode: false,
               startFragPrefetch: true,
               abrEwmaDefaultEstimate: 8000000,
-              fragLoadingTimeOut: 15000,
-              manifestLoadingTimeOut: 10000,
+              fragLoadingTimeOut: 32000,
+              fragLoadingMaxRetry: 4,
+              fragLoadingRetryDelay: 1000,
+              manifestLoadingTimeOut: 15000,
+              manifestLoadingMaxRetry: 3,
+              levelLoadingTimeOut: 15000,
+              levelLoadingMaxRetry: 3,
             });
             hlsInstance = hls;
             let mediaRecovery = 0;
             let netRecovery = 0;
+            let skipCount = 0;
+            let retryTimer: ReturnType<typeof setTimeout> | null = null;
 
             hls.loadSource(streamUrl);
             hls.attachMedia(video);
@@ -189,18 +197,58 @@ export default function ArtPlayerView({
 
             hls.on(Hls.Events.ERROR, (_e, data) => {
               if (destroyed || !data.fatal) return;
-              if (data.type === Hls.ErrorTypes.MEDIA_ERROR && mediaRecovery < 2) {
+
+              // Skip over occasional missing / 67-byte empty placeholder segments instead of aborting playback
+              const frag: any = (data as any).frag;
+              const isEmptyOrMissingFrag =
+                frag &&
+                typeof frag.start === 'number' &&
+                typeof frag.duration === 'number' &&
+                frag.sn !== 'initSegment' &&
+                (data.response?.code === 404 ||
+                  data.details === Hls.ErrorDetails.FRAG_LOAD_ERROR ||
+                  data.details === Hls.ErrorDetails.FRAG_PARSING_ERROR);
+
+              if (isEmptyOrMissingFrag && skipCount < 3) {
+                const jumpTo = frag.start + Math.max(frag.duration, 2) + 0.5;
+                if (Number.isFinite(jumpTo) && (!video.duration || jumpTo < video.duration - 1)) {
+                  skipCount += 1;
+                  try {
+                    video.currentTime = jumpTo;
+                    hls.startLoad(jumpTo);
+                    video.play().catch(() => {});
+                    return;
+                  } catch {}
+                }
+              }
+
+              if (data.type === Hls.ErrorTypes.MEDIA_ERROR && mediaRecovery < 3) {
                 mediaRecovery += 1;
                 hls.recoverMediaError();
                 return;
               }
-              if (data.type === Hls.ErrorTypes.NETWORK_ERROR && netRecovery < 1) {
+              if (data.type === Hls.ErrorTypes.NETWORK_ERROR && netRecovery < 4) {
                 netRecovery += 1;
-                hls.startLoad();
+                const delay = Math.min(3000, 500 * Math.pow(2, netRecovery - 1));
+                if (retryTimer) clearTimeout(retryTimer);
+                retryTimer = setTimeout(() => {
+                  if (!destroyed && hlsInstance === hls) {
+                    hls.startLoad();
+                  }
+                }, delay);
                 return;
               }
               callbacksRef.current.onFatalError?.();
             });
+
+            const origDestroy = hls.destroy.bind(hls);
+            hls.destroy = () => {
+              if (retryTimer) {
+                clearTimeout(retryTimer);
+                retryTimer = null;
+              }
+              origDestroy();
+            };
           } else if (video.canPlayType('application/vnd.apple.mpegurl')) {
             const safariUrl = streamUrl.replace(/[&?]directParts=1/g, '');
             video.src = safariUrl;

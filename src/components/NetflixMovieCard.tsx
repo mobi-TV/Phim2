@@ -22,6 +22,7 @@ const SHORT_SOURCE_LABELS: Record<string, string> = {
   ophim: 'OPhim',
   hieugaphim: 'HieuGa',
   phimhd: 'PhimHD',
+  auraflix: 'AuraFlix',
 };
 
 function preconnectOrigin(origin?: string) {

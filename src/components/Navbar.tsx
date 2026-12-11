@@ -301,6 +301,15 @@ export default function Navbar() {
               <Link href="/danh-sach/phim-moi-cap-nhat" prefetch={false}>
                 Phim Mới Cập Nhật
               </Link>
+              <Link href="/danh-sach/kho-auraflix" prefetch={false}>
+                Kho AuraFlix VIP
+              </Link>
+              <Link href="/danh-sach/kho-hieugaphim" prefetch={false}>
+                Kho HieuGaPhim AI
+              </Link>
+              <Link href="/danh-sach/kho-film4k" prefetch={false}>
+                Kho Film4K Ultra HD
+              </Link>
               <Link href="/danh-sach-cua-toi" prefetch={false}>
                 Tủ Phim Của Tôi
               </Link>
@@ -651,6 +660,15 @@ export default function Navbar() {
                 style={{ color: pathname === '/live-bong' ? '#38d9f5' : '#fca5a5' }}
               >
                 <i className="fas fa-futbol"></i> Live Bóng
+              </Link>
+              <Link href="/danh-sach/kho-auraflix" prefetch={false} className={`sidebar__link ${pathname === '/danh-sach/kho-auraflix' ? 'active' : ''}`}>
+                <i className="fas fa-bolt"></i> Kho AuraFlix VIP
+              </Link>
+              <Link href="/danh-sach/kho-hieugaphim" prefetch={false} className={`sidebar__link ${pathname === '/danh-sach/kho-hieugaphim' ? 'active' : ''}`}>
+                <i className="fas fa-wand-magic-sparkles"></i> Kho HieuGaPhim AI
+              </Link>
+              <Link href="/danh-sach/kho-film4k" prefetch={false} className={`sidebar__link ${pathname === '/danh-sach/kho-film4k' ? 'active' : ''}`}>
+                <i className="fas fa-gem"></i> Kho Film4K Ultra HD
               </Link>
               <Link href="/danh-sach-cua-toi" prefetch={false} className={`sidebar__link ${pathname === '/danh-sach-cua-toi' ? 'active' : ''}`}>
                 <i className="fas fa-bookmark"></i> Tủ Phim & Lịch Sử

@@ -1,0 +1,1097 @@
+/**
+ * HIEUGAPHIM SOURCE ADAPTER (https://hieugaphim.fun/)
+ * - Catalog & filterable AI-Dubbed Movies (/api/ai-dubbing/movies)
+ * - TopPhim Search & Stream Resolver (/api/tophim, /api/motchill)
+ * - Pre-rendered Studio AI Dubbing Audio Resolver (/api/ai-dubbing & /audio/*.m4a)
+ * - Strict SSRF allowlist validation, IPv4 keep-alive agent, TTL caches & circuit breaker
+ */
+
+const https = require("https");
+const axios = require("axios");
+
+const HIEUGAPHIM_ORIGIN = "https://hieugaphim.fun";
+const USER_AGENT =
+    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
+
+const httpsAgent = new https.Agent({
+    keepAlive: true,
+    maxSockets: 24,
+    maxFreeSockets: 8,
+    family: 4
+});
+
+function buildDailyCookie() {
+    const today = new Date().toISOString().slice(0, 10);
+    return `xgc_daily_pass=${today}`;
+}
+
+function getDefaultHeaders(refererPath = "/") {
+    return {
+        "User-Agent": USER_AGENT,
+        "Accept": "application/json, text/plain, */*",
+        "Referer": `${HIEUGAPHIM_ORIGIN}${refererPath}`,
+        "Origin": HIEUGAPHIM_ORIGIN,
+        "x-client-platform": "web",
+        "Cookie": buildDailyCookie()
+    };
+}
+
+const httpClient = axios.create({
+    baseURL: HIEUGAPHIM_ORIGIN,
+    httpsAgent,
+    timeout: 7000,
+    validateStatus: () => true
+});
+
+// Simple TTL cache
+const CACHE_TTL = {
+    catalog: 3 * 60 * 1000,
+    search: 2 * 60 * 1000,
+    aiDub: 90 * 1000,
+    streams: 3 * 60 * 1000
+};
+const memCache = new Map();
+
+function cacheGet(key) {
+    const entry = memCache.get(key);
+    if (!entry) return null;
+    if (Date.now() > entry.exp) {
+        memCache.delete(key);
+        return null;
+    }
+    return entry.val;
+}
+
+function cacheSet(key, val, ttlMs) {
+    if (memCache.size > 400) {
+        const oldestKey = memCache.keys().next().value;
+        if (oldestKey) memCache.delete(oldestKey);
+    }
+    memCache.set(key, { val, exp: Date.now() + ttlMs });
+}
+
+// Circuit breaker
+let consecutiveFailures = 0;
+let circuitOpenUntil = 0;
+function recordSuccess() {
+    consecutiveFailures = 0;
+    circuitOpenUntil = 0;
+}
+function recordFailure() {
+    consecutiveFailures += 1;
+    if (consecutiveFailures >= 5) {
+        circuitOpenUntil = Date.now() + 25 * 1000;
+    }
+}
+function isCircuitOpen() {
+    return circuitOpenUntil > Date.now();
+}
+
+function sanitizeSlug(raw) {
+    const cleaned = String(raw || "")
+        .trim()
+        .toLowerCase()
+        .replace(/^hieugaphim_/, "")
+        .replace(/[^a-z0-9-]/g, "");
+    if (!cleaned || cleaned.length > 140) return "";
+    return cleaned;
+}
+
+function slugifyVietnamese(str) {
+    return String(str || "")
+        .normalize("NFD")
+        .replace(/[\u0300-\u036f]/g, "")
+        .replace(/đ/g, "d")
+        .replace(/Đ/g, "d")
+        .toLowerCase()
+        .replace(/[^a-z0-9]+/g, "-")
+        .replace(/^-+|-+$/g, "")
+        .slice(0, 140);
+}
+
+function sanitizeEpisode(raw) {
+    const cleaned = String(raw || "")
+        .trim()
+        .toLowerCase()
+        .replace(/^tap[-_\s]*/i, "")
+        .replace(/[^a-z0-9_-]/g, "");
+    if (!cleaned || cleaned.length > 32) return "full";
+    return cleaned;
+}
+
+/**
+ * Strictly validates that an upstream audio path belongs ONLY to https://hieugaphim.fun/audio/...
+ * Prevents SSRF, path traversal, scheme injection, or open-proxy abuse.
+ */
+function validateHieugaphimAudioPath(rawPath) {
+    if (!rawPath || typeof rawPath !== "string") return "";
+    let candidate = rawPath.trim();
+    if (!candidate || candidate.length > 600 || /[\r\n\0]/.test(candidate)) return "";
+
+    if (/^https?:\/\//i.test(candidate)) {
+        try {
+            const parsed = new URL(candidate);
+            if (parsed.protocol !== "https:" || parsed.hostname.toLowerCase() !== "hieugaphim.fun") {
+                return "";
+            }
+            candidate = `${parsed.pathname}${parsed.search || ""}`;
+        } catch {
+            return "";
+        }
+    }
+
+    if (!candidate.startsWith("/audio/")) return "";
+    if (candidate.includes("..") || candidate.includes("\\") || candidate.includes("@")) return "";
+
+    const [pathOnly, queryOnly] = candidate.split("?");
+    if (!/^\/audio\/[A-Za-z0-9._\-\/]+\.(?:m4a|mp3|mp4|aac|ogg|wav)$/i.test(pathOnly)) {
+        return "";
+    }
+    if (queryOnly && !/^[A-Za-z0-9._\-=&%]+$/.test(queryOnly)) {
+        return "";
+    }
+    return queryOnly ? `${pathOnly}?${queryOnly}` : pathOnly;
+}
+
+function normalizeImageUrl(raw) {
+    const s = String(raw || "").replace(/&amp;/g, "&").trim();
+    if (!s) return "";
+    if (/^https?:\/\//i.test(s)) return s;
+    return `https://phimimg.com/${s.replace(/^\/+/, "")}`;
+}
+
+function isSeriesItem(item) {
+    const rawType = String(item?.type || "").toLowerCase();
+    if (rawType === "series" || rawType === "hoathinh" || rawType === "tvshows") return true;
+    const epTotal = parseInt(String(item?.episode_total || "1").replace(/\D/g, ""), 10);
+    if (Number.isFinite(epTotal) && epTotal > 1) return true;
+    const epCur = String(item?.episode_current || "").toLowerCase();
+    if (/tập\s*\d+/i.test(epCur) && !/\b(full|1\/1)\b/i.test(epCur)) return true;
+    return false;
+}
+
+const KKPHIM_ORIGIN = "https://phimapi.com";
+const OPHIM_ORIGIN = "https://ophim1.com";
+
+function hasReadableLatinTitle(str) {
+    const stripped = String(str || "")
+        .normalize("NFD")
+        .replace(/[\u0300-\u036f]/g, "")
+        .replace(/đ/gi, "d")
+        .trim();
+    return /[a-z0-9]{2,}/i.test(stripped);
+}
+
+function normalizeCatalogItem(item, { forceStudioAi = true } = {}) {
+    if (!item || !item.slug) return null;
+    const slug = sanitizeSlug(item.slug);
+    if (!slug) return null;
+
+    const rawName = String(item.name || "").trim();
+    const rawOrigin = String(item.origin_name || item.original_name || "").trim();
+    const name = hasReadableLatinTitle(rawName)
+        ? rawName
+        : hasReadableLatinTitle(rawOrigin)
+        ? rawOrigin
+        : "";
+    if (!name) return null;
+
+    const isSeries = isSeriesItem(item);
+    const poster = normalizeImageUrl(item.poster_url || item.thumb_url);
+    const background = normalizeImageUrl(item.thumb_url || item.poster_url);
+    const yearNum = parseInt(String(item.year || "").slice(0, 4), 10);
+    const yearStr = Number.isFinite(yearNum) && yearNum >= 1950 ? String(yearNum) : "";
+    const genres = Array.isArray(item.category)
+        ? item.category.map((c) => (typeof c === "string" ? c : c?.name)).filter(Boolean)
+        : Array.isArray(item.genres)
+        ? item.genres.filter(Boolean)
+        : [];
+    const countries = Array.isArray(item.country)
+        ? item.country.map((c) => (typeof c === "string" ? c : c?.name)).filter(Boolean)
+        : [];
+    const dubbedEpisodes = Array.isArray(item.dubbed_episodes) ? item.dubbed_episodes : [];
+    const quality = String(item.quality || "FHD").toUpperCase();
+    const epCurrent = String(item.episode_current || (isSeries ? "Đang cập nhật" : "Full")).trim();
+    const hasStudioAiDub = Boolean(forceStudioAi || item.hasStudioAiDub || dubbedEpisodes.length > 0);
+    const rawLang = String(item.lang || (hasStudioAiDub ? "Thuyết Minh AI" : "Vietsub")).trim();
+    const lang = hasStudioAiDub
+        ? (/ai/i.test(rawLang) ? "Thuyết Minh AI" : `${rawLang} • TM AI`)
+        : rawLang || "Vietsub";
+
+    return {
+        id: `hieugaphim_${slug}`,
+        hieugaphimSlug: slug,
+        slug,
+        type: isSeries ? "series" : "movie",
+        name,
+        originName: rawOrigin,
+        origin_name: rawOrigin,
+        poster,
+        background: background || poster,
+        posterShape: "landscape",
+        year: yearStr,
+        releaseInfo: yearStr,
+        quality,
+        lang,
+        episodeCurrent: epCurrent,
+        episode_current: epCurrent,
+        episode_total: item.episode_total || (isSeries ? 12 : 1),
+        genres,
+        country: countries.join(", "),
+        description: hasStudioAiDub
+            ? `✨ Thuyết Minh AI Studio (HieuGaPhim) • ${quality}${yearStr ? ` • ${yearStr}` : ""}${
+                  dubbedEpisodes.length > 0 ? ` • Đã có TM AI: ${dubbedEpisodes.slice(0, 6).join(", ")}` : ""
+              }`
+            : `🎬 HieuGaPhim • ${rawOrigin || name}${yearStr ? ` • ${yearStr}` : ""} • ${quality} • ${lang}`,
+        sourceTag: "HieuGaPhim",
+        source: "HieuGaPhim",
+        sourcesList: ["HieuGaPhim"],
+        sourceCount: 1,
+        hasStudioAiDub,
+        dubbedEpisodes,
+        updatedAt: item.updated_at || item.modified?.time || new Date().toISOString()
+    };
+}
+
+/**
+ * Loads ALL pre-rendered Studio AI-dubbed movies from HieuGaPhim (all pages, cached 10m).
+ * Used for both fast Studio AI tagging across all catalogs and fuzzy title-to-slug resolution.
+ */
+async function getStudioAiDubPool(timeoutMs = 5000) {
+    const cacheKey = "hg_studio_ai_pool_v2";
+    const cached = cacheGet(cacheKey);
+    if (cached) return cached;
+    if (isCircuitOpen()) {
+        return { items: [], slugSet: new Set(), bySlug: new Map(), byNormTitle: new Map() };
+    }
+
+    try {
+        const p1Resp = await httpClient.get(`/api/ai-dubbing/movies?page=1&limit=36`, {
+            headers: getDefaultHeaders("/explore?lang=thuyet-minh-ai"),
+            timeout: timeoutMs
+        });
+        if (p1Resp.status !== 200 || !Array.isArray(p1Resp.data?.items)) {
+            recordFailure();
+            return { items: [], slugSet: new Set(), bySlug: new Map(), byNormTitle: new Map() };
+        }
+        recordSuccess();
+
+        const totalPages = Math.min(6, Math.max(1, Number(p1Resp.data?.pagination?.totalPages) || 1));
+        const rawAll = [...p1Resp.data.items];
+
+        if (totalPages > 1) {
+            const extraPages = [];
+            for (let p = 2; p <= totalPages; p++) {
+                extraPages.push(
+                    httpClient
+                        .get(`/api/ai-dubbing/movies?page=${p}&limit=36`, {
+                            headers: getDefaultHeaders("/explore?lang=thuyet-minh-ai"),
+                            timeout: timeoutMs
+                        })
+                        .catch(() => null)
+                );
+            }
+            const settled = await Promise.all(extraPages);
+            for (const r of settled) {
+                if (r && r.status === 200 && Array.isArray(r.data?.items)) {
+                    rawAll.push(...r.data.items);
+                }
+            }
+        }
+
+        const items = [];
+        const slugSet = new Set();
+        const bySlug = new Map();
+        const byNormTitle = new Map();
+
+        for (const raw of rawAll) {
+            const norm = normalizeCatalogItem(raw, { forceStudioAi: true });
+            if (!norm || slugSet.has(norm.slug)) continue;
+            slugSet.add(norm.slug);
+            bySlug.set(norm.slug, norm);
+            items.push(norm);
+
+            const nKey = slugifyVietnamese(norm.name);
+            const oKey = slugifyVietnamese(norm.originName);
+            if (nKey && !byNormTitle.has(nKey)) byNormTitle.set(nKey, norm);
+            if (oKey && !byNormTitle.has(oKey)) byNormTitle.set(oKey, norm);
+        }
+
+        const pool = { items, slugSet, bySlug, byNormTitle };
+        if (items.length > 0) {
+            cacheSet(cacheKey, pool, 10 * 60 * 1000);
+        }
+        return pool;
+    } catch {
+        recordFailure();
+        return { items: [], slugSet: new Set(), bySlug: new Map(), byNormTitle: new Map() };
+    }
+}
+
+/**
+ * Fetches HieuGaPhim's BXH hot trending list (/api/bxh) and enriches metadata via KKPhim/OPhim.
+ */
+async function fetchHieugaphimBxh(timeoutMs = 4200) {
+    const cacheKey = "hg_bxh_enriched_v1";
+    const cached = cacheGet(cacheKey);
+    if (cached) return cached;
+    if (isCircuitOpen()) return [];
+
+    try {
+        const resp = await httpClient.get(`/api/bxh`, {
+            headers: getDefaultHeaders("/"),
+            timeout: Math.min(timeoutMs, 3500)
+        });
+        const rawList = Array.isArray(resp.data?.items)
+            ? resp.data.items
+            : Array.isArray(resp.data?.data)
+            ? resp.data.data
+            : Array.isArray(resp.data)
+            ? resp.data
+            : [];
+        if (resp.status !== 200 || rawList.length === 0) return [];
+        recordSuccess();
+
+        const pool = await getStudioAiDubPool(Math.min(timeoutMs, 3000));
+        const out = [];
+        const seen = new Set();
+
+        for (const row of rawList.slice(0, 24)) {
+            const slug = sanitizeSlug(row?.movie_slug || row?.slug || "");
+            if (!slug || seen.has(slug)) continue;
+            seen.add(slug);
+
+            const inPool = pool.bySlug.get(slug);
+            if (inPool) {
+                out.push(inPool);
+                continue;
+            }
+
+            const poster = normalizeImageUrl(row?.poster_url || row?.thumb_url || "");
+            if (!poster) continue;
+            const norm = normalizeCatalogItem(
+                {
+                    slug,
+                    name: row?.movie_name || row?.name || slug,
+                    origin_name: row?.origin_name || "",
+                    poster_url: poster,
+                    thumb_url: normalizeImageUrl(row?.thumb_url || poster),
+                    year: row?.year || "",
+                    type: row?.type || "single",
+                    quality: row?.quality || "FHD",
+                    lang: row?.lang || "Vietsub",
+                    episode_current: row?.episode_current || "Full"
+                },
+                { forceStudioAi: false }
+            );
+            if (norm) out.push(norm);
+        }
+
+        if (out.length > 0) {
+            cacheSet(cacheKey, out, 8 * 60 * 1000);
+        }
+        return out;
+    } catch {
+        return [];
+    }
+}
+
+/**
+ * Fetches HieuGaPhim's broad Explore catalog backing (mirrors hieugaphim.fun/explore which aggregates
+ * KKPhim + OPhim + TopPhim and overlays Studio AI Dubbing flags) so Kho HieuGaPhim has 50+ full pages.
+ */
+async function fetchHieugaphimExploreBacking({
+    page = 1,
+    limit = 24,
+    type = "",
+    year = "",
+    cat = "",
+    country = "",
+    studioSlugSet = new Set(),
+    timeoutMs = 4500
+} = {}) {
+    const safePage = Math.max(1, Math.min(50, parseInt(page, 10) || 1));
+    const cacheKey = `hg_explore_${safePage}_${limit}_${type}_${year}_${cat}_${country}`;
+    const cached = cacheGet(cacheKey);
+    if (cached) return cached;
+
+    let apiPath = "danh-sach/phim-moi-cap-nhat";
+    if (cat) apiPath = `the-loai/${cat}`;
+    else if (country) apiPath = `quoc-gia/${country}`;
+    else if (year) apiPath = `nam/${year}`;
+    else if (type === "phim-le") apiPath = "danh-sach/phim-le";
+    else if (type === "phim-bo") apiPath = "danh-sach/phim-bo";
+    else if (type === "hoat-hinh" || type === "anime") apiPath = "danh-sach/hoat-hinh";
+    else if (type === "tvshows") apiPath = "danh-sach/tv-shows";
+
+    const kkUrl =
+        apiPath === "danh-sach/phim-moi-cap-nhat"
+            ? `${KKPHIM_ORIGIN}/danh-sach/phim-moi-cap-nhat?page=${safePage}`
+            : `${KKPHIM_ORIGIN}/v1/api/${apiPath}?page=${safePage}&limit=${Math.min(24, limit)}`;
+    const opPath = apiPath.startsWith("nam/")
+        ? `nam-phat-hanh/${apiPath.replace("nam/", "")}`
+        : apiPath;
+    const opUrl = `${OPHIM_ORIGIN}/v1/api/${opPath}?page=${safePage}`;
+
+    const [kkRes, opRes] = await Promise.allSettled([
+        axios.get(kkUrl, { timeout: Math.min(timeoutMs, 3500), validateStatus: () => true }),
+        axios.get(opUrl, { timeout: Math.min(timeoutMs, 3500), validateStatus: () => true })
+    ]);
+
+    const rawItems = [];
+    if (kkRes.status === "fulfilled" && kkRes.value?.status === 200) {
+        const list = kkRes.value.data?.data?.items || kkRes.value.data?.items || [];
+        if (Array.isArray(list)) rawItems.push(...list);
+    }
+    if (opRes.status === "fulfilled" && opRes.value?.status === 200) {
+        const list = opRes.value.data?.data?.items || opRes.value.data?.items || [];
+        if (Array.isArray(list)) {
+            const imgBase = opRes.value.data?.data?.APP_DOMAIN_CDN_IMAGE || "https://img.ophim.live";
+            for (const it of list) {
+                const thumb = it.thumb_url && !/^https?:/i.test(it.thumb_url)
+                    ? `${imgBase}/uploads/movies/${it.thumb_url.replace(/^\/+/, "")}`
+                    : it.thumb_url;
+                const poster = it.poster_url && !/^https?:/i.test(it.poster_url)
+                    ? `${imgBase}/uploads/movies/${it.poster_url.replace(/^\/+/, "")}`
+                    : it.poster_url;
+                rawItems.push({ ...it, thumb_url: thumb, poster_url: poster });
+            }
+        }
+    }
+
+    const seen = new Set();
+    const out = [];
+    for (const raw of rawItems) {
+        const slug = sanitizeSlug(raw?.slug || "");
+        if (!slug || seen.has(slug)) continue;
+        seen.add(slug);
+        const hasAi = studioSlugSet.has(slug);
+        const norm = normalizeCatalogItem(raw, { forceStudioAi: hasAi });
+        if (!norm || !norm.poster) continue;
+        out.push(norm);
+        if (out.length >= limit) break;
+    }
+
+    if (out.length > 0) {
+        cacheSet(cacheKey, out, CACHE_TTL.catalog);
+    }
+    return out;
+}
+
+function matchesFilterItem(item, { type = "", year = "", cat = "", country = "", animeOnly = false, excludeAnime = false } = {}) {
+    if (!item) return false;
+    if (type === "phim-le" && item.type === "series") return false;
+    if (type === "phim-bo" && item.type !== "series") return false;
+    if (year && String(item.year || "") !== String(year)) return false;
+
+    const genresSlug = (Array.isArray(item.genres) ? item.genres : []).map(slugifyVietnamese);
+    const countrySlug = slugifyVietnamese(item.country || "");
+    const isAnim =
+        genresSlug.some((g) => g.includes("hoat-hinh") || g.includes("anime")) ||
+        /hoạt hình|anime/i.test(`${item.name} ${item.description || ""}`);
+
+    if (animeOnly && !isAnim) return false;
+    if (excludeAnime && isAnim) return false;
+
+    if (cat) {
+        const wantCat = slugifyVietnamese(cat);
+        if (wantCat && !genresSlug.some((g) => g.includes(wantCat) || wantCat.includes(g))) {
+            return false;
+        }
+    }
+    if (country) {
+        const wantCountry = slugifyVietnamese(country);
+        if (wantCountry && wantCountry !== "au-my" && !countrySlug.includes(wantCountry)) {
+            return false;
+        }
+        if (wantCountry === "au-my" && !/au-my|my|anh|phap|canada|uc/.test(countrySlug)) {
+            return false;
+        }
+    }
+    return true;
+}
+
+/**
+ * Fetches HieuGaPhim catalog:
+ * - When `includeExploreBacking` is true (default for Kho HieuGaPhim):
+ *   Combines Studio AI-dubbed movies + BXH trending + full multi-page Explore library (50 pages x 24 items)
+ *   so Kho HieuGaPhim is always rich and never stuck at 39 movies.
+ * - When `includeExploreBacking` is false (used inside multi-source community blending):
+ *   Returns filtered HieuGaPhim Studio AI-dubbed & BXH movies for that category/filter cleanly.
+ */
+async function fetchHieugaphimCatalog({
+    page = 1,
+    limit = 24,
+    type = "",
+    year = "",
+    cat = "",
+    country = "",
+    category = "",
+    apiPath = "",
+    includeExploreBacking = true,
+    timeoutMs = 5500
+} = {}) {
+    const safePage = Math.max(1, Math.min(50, parseInt(page, 10) || 1));
+    const safeLimit = Math.max(1, Math.min(40, parseInt(limit, 10) || 24));
+    const cleanCat = String(category || "").toLowerCase().replace(/^cat_/, "").replace(/_/g, "-");
+    const cleanApi = String(apiPath || "").toLowerCase();
+
+    let safeType = ["phim-le", "phim-bo", "hoat-hinh", "anime", "tvshows"].includes(type) ? type : "";
+    if (!safeType) {
+        if (cleanCat.includes("phim-le") || cleanApi.includes("phim-le") || cleanCat.includes("chieu-rap") || cleanCat === "phim-4k") {
+            safeType = "phim-le";
+        } else if (cleanCat.includes("phim-bo") || cleanApi.includes("phim-bo")) {
+            safeType = "phim-bo";
+        } else if (cleanCat.includes("hoat-hinh") || cleanCat.includes("anime") || cleanApi.includes("hoat-hinh")) {
+            safeType = "hoat-hinh";
+        }
+    }
+
+    let safeCat = String(cat || "").trim().toLowerCase();
+    if (!safeCat && cleanApi.startsWith("the-loai/")) {
+        safeCat = cleanApi.replace("the-loai/", "").split("/")[0];
+    }
+
+    let safeCountry = String(country || "").trim().toLowerCase();
+    if (!safeCountry && cleanApi.startsWith("quoc-gia/")) {
+        safeCountry = cleanApi.replace("quoc-gia/", "").split("/")[0];
+    } else if (!safeCountry && (cleanCat === "au-my" || cleanCat === "han-trung")) {
+        safeCountry = cleanCat === "au-my" ? "au-my" : "han-quoc";
+    }
+
+    const yrMatch = String(year || "").match(/\b((?:19|20)\d{2})\b/) || cleanApi.match(/nam\/((?:19|20)\d{2})/);
+    const safeYear = yrMatch ? yrMatch[1] : "";
+
+    const animeOnly = safeType === "hoat-hinh" || safeType === "anime" || cleanCat.includes("thieu-nhi");
+    const excludeAnime = !animeOnly && Boolean(cleanCat && !cleanCat.includes("hieugaphim"));
+
+    const cacheKey = `hg_cat_v2_${safePage}_${safeLimit}_${safeType}_${safeYear}_${safeCat}_${safeCountry}_${includeExploreBacking ? 1 : 0}_${excludeAnime ? 1 : 0}`;
+    const cached = cacheGet(cacheKey);
+    if (cached) return cached;
+
+    try {
+        const pool = await getStudioAiDubPool(Math.min(timeoutMs, 4200));
+        const filteredStudio = pool.items.filter((it) =>
+            matchesFilterItem(it, {
+                type: safeType === "hoat-hinh" || safeType === "anime" ? "" : safeType,
+                year: safeYear,
+                cat: safeCat,
+                country: safeCountry,
+                animeOnly,
+                excludeAnime
+            })
+        );
+
+        // Mode B: Community multi-source blending across ALL categories
+        // Combines HieuGaPhim Studio AI + BXH + Explore backing (OPhim-first so it adds fresh diversity alongside KKPhim)
+        if (!includeExploreBacking) {
+            const wantDubOnly = Boolean(
+                cleanCat.includes("thuyet-minh") ||
+                cleanApi.includes("thuyet-minh") ||
+                cleanCat.includes("long-tieng") ||
+                cleanApi.includes("long-tieng") ||
+                cleanCat === "phim-4k"
+            );
+            const bxhItems =
+                safePage === 1 && !safeCat && !safeCountry && !safeYear
+                    ? await fetchHieugaphimBxh(Math.min(timeoutMs, 2400)).catch(() => [])
+                    : [];
+            const combined = [];
+            const seen = new Set();
+            const tryPush = (it) => {
+                if (!it || !it.slug || seen.has(it.slug)) return;
+                if (
+                    !matchesFilterItem(it, {
+                        type: safeType === "hoat-hinh" || safeType === "anime" ? "" : safeType,
+                        year: safeYear,
+                        cat: safeCat,
+                        country: safeCountry,
+                        animeOnly,
+                        excludeAnime
+                    })
+                ) {
+                    return;
+                }
+                if (
+                    wantDubOnly &&
+                    !it.hasStudioAiDub &&
+                    !/thuy[eế]t\s*minh|l[oồ]ng\s*ti[eế]ng/i.test(String(it.lang || ""))
+                ) {
+                    return;
+                }
+                seen.add(it.slug);
+                combined.push(it);
+            };
+
+            for (const it of filteredStudio) tryPush(it);
+            for (const it of bxhItems) tryPush(it);
+
+            // Supplement from HieuGaPhim Explore backing whenever Studio AI + BXH has fewer than safeLimit items
+            // so EVERY category (Thể Loại, Quốc Gia, Năm, Hoạt Hình, Phim Lẻ, Phim Bộ, Chiếu Rạp...) gets rich HieuGaPhim entries
+            if (combined.length < safeLimit) {
+                const exploreBack = await fetchHieugaphimExploreBacking({
+                    page: safePage,
+                    limit: safeLimit + 10,
+                    type: safeType,
+                    year: safeYear,
+                    cat: safeCat,
+                    country: safeCountry,
+                    studioSlugSet: pool.slugSet,
+                    timeoutMs: Math.min(timeoutMs, 3400)
+                }).catch(() => []);
+                for (const it of exploreBack) {
+                    tryPush(it);
+                    if (combined.length >= safeLimit) break;
+                }
+            }
+
+            const pageItems = combined.slice(0, safeLimit);
+            const result = {
+                items: pageItems,
+                hasMore: pageItems.length >= 8 && safePage < 50,
+                totalPages: pageItems.length >= 8 ? 50 : safePage,
+                total: combined.length
+            };
+            if (pageItems.length > 0) cacheSet(cacheKey, result, CACHE_TTL.catalog);
+            return result;
+        }
+
+        // Mode A: Dedicated Kho HieuGaPhim — rich 50-page catalog leading with Studio AI-dubbed hits
+        const seen = new Set();
+        const merged = [];
+
+        // Distribute Studio AI-dubbed hits across Page 1 (top 16) & Page 2 (remaining) so users immediately see AI Studio films + fresh library
+        const studioPerFirstPages = 16;
+        if (safePage <= 3 && filteredStudio.length > 0) {
+            const sStart = (safePage - 1) * studioPerFirstPages;
+            const sSlice = filteredStudio.slice(sStart, sStart + studioPerFirstPages);
+            for (const it of sSlice) {
+                if (!seen.has(it.slug)) {
+                    seen.add(it.slug);
+                    merged.push(it);
+                }
+            }
+        }
+
+        // Fill remaining slots up to safeLimit from HieuGaPhim Explore backing (KKPhim + OPhim + Studio AI overlay)
+        if (merged.length < safeLimit) {
+            const exploreItems = await fetchHieugaphimExploreBacking({
+                page: safePage,
+                limit: safeLimit + 8,
+                type: safeType,
+                year: safeYear,
+                cat: safeCat,
+                country: safeCountry,
+                studioSlugSet: pool.slugSet,
+                timeoutMs
+            }).catch(() => []);
+
+            for (const it of exploreItems) {
+                if (!it || seen.has(it.slug)) continue;
+                seen.add(it.slug);
+                merged.push(it);
+                if (merged.length >= safeLimit) break;
+            }
+        }
+
+        const result = {
+            items: merged.slice(0, safeLimit),
+            hasMore: merged.length >= 12 && safePage < 50,
+            totalPages: merged.length >= 12 ? 50 : safePage,
+            total: Math.max(merged.length, 1200)
+        };
+        if (result.items.length > 0) {
+            cacheSet(cacheKey, result, CACHE_TTL.catalog);
+        }
+        return result;
+    } catch {
+        recordFailure();
+        return { items: [], hasMore: false, totalPages: 1, total: 0 };
+    }
+}
+
+/**
+ * Searches HieuGaPhim: combines full Studio AI-dubbed pool matching + live /api/tophim search.
+ */
+async function searchHieugaphim(keyword, limit = 18, page = 1, timeoutMs = 4500) {
+    const kw = String(keyword || "").trim();
+    if (!kw || kw.length < 2) return [];
+
+    const cacheKey = `hg_search_${kw.toLowerCase()}_${limit}_${page}`;
+    const cached = cacheGet(cacheKey);
+    if (cached) return cached;
+    if (isCircuitOpen()) return [];
+
+    const normKw = slugifyVietnamese(kw).replace(/-/g, " ");
+    const results = [];
+    const seen = new Set();
+
+    try {
+        const [studioPoolRes, tophimResp] = await Promise.allSettled([
+            getStudioAiDubPool(Math.min(timeoutMs, 3500)),
+            httpClient.get(
+                `/api/tophim?action=search&keyword=${encodeURIComponent(kw)}&limit=${Math.min(30, limit)}`,
+                {
+                    headers: getDefaultHeaders("/"),
+                    timeout: timeoutMs
+                }
+            )
+        ]);
+
+        const studioSlugSet =
+            studioPoolRes.status === "fulfilled" && studioPoolRes.value?.slugSet
+                ? studioPoolRes.value.slugSet
+                : new Set();
+
+        // 1. Prioritize exact/partial matches from full HieuGaPhim Studio AI-Dubbed pool
+        if (studioPoolRes.status === "fulfilled" && Array.isArray(studioPoolRes.value?.items)) {
+            for (const item of studioPoolRes.value.items) {
+                const hay = slugifyVietnamese(`${item.name} ${item.originName} ${item.slug}`).replace(/-/g, " ");
+                if (hay.includes(normKw)) {
+                    if (!seen.has(item.slug)) {
+                        seen.add(item.slug);
+                        results.push(item);
+                    }
+                }
+            }
+        }
+
+        // 2. Append TopPhim search matches (skipping placeholder "PĐ." items with broken names)
+        if (
+            tophimResp.status === "fulfilled" &&
+            tophimResp.value?.status === 200 &&
+            Array.isArray(tophimResp.value?.data?.items)
+        ) {
+            recordSuccess();
+            for (const raw of tophimResp.value.data.items) {
+                const name = String(raw?.name || "").trim();
+                if (!name || name.length < 2 || /^(pđ\.|pd\.|vietsub|tm)$/i.test(name)) continue;
+                const sClean = sanitizeSlug(raw?.slug || "");
+                const norm = normalizeCatalogItem(
+                    {
+                        ...raw,
+                        lang: raw.lang || "Song Ngữ"
+                    },
+                    { forceStudioAi: studioSlugSet.has(sClean) }
+                );
+                if (!norm || seen.has(norm.slug)) continue;
+                seen.add(norm.slug);
+                results.push(norm);
+                if (results.length >= limit) break;
+            }
+        }
+
+        cacheSet(cacheKey, results, CACHE_TTL.search);
+        return results;
+    } catch {
+        recordFailure();
+        return results;
+    }
+}
+
+/**
+ * Checks whether HieuGaPhim has a pre-rendered Studio AI Dubbing audio track (.m4a)
+ * for a given movie slug & episode, rewriting the audioUrl to our safe local proxy.
+ */
+async function fetchHieugaphimAiDubTrack(
+    rawSlug,
+    rawEpisode = "full",
+    { altSlugs = [], hostUrl = "", timeoutMs = 4500 } = {}
+) {
+    const primarySlug = sanitizeSlug(rawSlug);
+    const epNorm = sanitizeEpisode(rawEpisode);
+
+    const slugCandidates = [];
+    const pushCand = (raw) => {
+        const clean = sanitizeSlug(raw) || slugifyVietnamese(raw);
+        if (!clean || clean.length < 2) return;
+        if (!slugCandidates.includes(clean)) slugCandidates.push(clean);
+        // Also try year-stripped & season-stripped variants (e.g. movie-2025 -> movie)
+        const noYear = clean.replace(/-(?:19|20)\d{2}$/, "");
+        if (noYear && noYear.length >= 2 && noYear !== clean && !slugCandidates.includes(noYear)) {
+            slugCandidates.push(noYear);
+        }
+        const noPart = clean.replace(/-(?:phan|season|tap)-\d+$/, "");
+        if (noPart && noPart.length >= 2 && noPart !== clean && !slugCandidates.includes(noPart)) {
+            slugCandidates.push(noPart);
+        }
+    };
+
+    if (primarySlug) pushCand(primarySlug);
+    if (Array.isArray(altSlugs)) {
+        for (const s of altSlugs) {
+            pushCand(s);
+            if (slugCandidates.length >= 6) break;
+        }
+    }
+
+    // Check local cached Studio AI pool for exact title/slug match to resolve mismatched cross-source slugs immediately
+    try {
+        const pool = await getStudioAiDubPool(1800);
+        if (pool && pool.items.length > 0) {
+            for (const cand of [...slugCandidates]) {
+                const matched = pool.bySlug.get(cand) || pool.byNormTitle.get(cand);
+                if (matched?.slug && !slugCandidates.includes(matched.slug)) {
+                    slugCandidates.unshift(matched.slug);
+                }
+            }
+        }
+    } catch {
+        // non-blocking
+    }
+
+    const finalCandidates = slugCandidates.slice(0, 6);
+    if (finalCandidates.length === 0) {
+        return { available: false, reason: "invalid_slug" };
+    }
+
+    const cacheKey = `hg_aidub_${finalCandidates.join("|")}_${epNorm}`;
+    const cached = cacheGet(cacheKey);
+    if (cached) {
+        if (cached.available && cached.rawAudioPath) {
+            const proxyPath = `/api/hieugaphim/audio?path=${encodeURIComponent(cached.rawAudioPath)}`;
+            return {
+                ...cached,
+                audioUrl: hostUrl ? `${hostUrl}${proxyPath}` : proxyPath
+            };
+        }
+        return cached;
+    }
+
+    if (isCircuitOpen()) {
+        return { available: false, reason: "circuit_open" };
+    }
+
+    const epCandidates = [];
+    if (epNorm) epCandidates.push(epNorm);
+    if (/^\d+$/.test(epNorm)) {
+        const unpadded = String(parseInt(epNorm, 10));
+        if (!epCandidates.includes(unpadded)) epCandidates.push(unpadded);
+        if (unpadded === "1" && !epCandidates.includes("full")) epCandidates.push("full");
+    } else if (epNorm === "full") {
+        epCandidates.push("1");
+    }
+
+    const probeOne = async (slug, ep) => {
+        try {
+            const resp = await httpClient.get(
+                `/api/ai-dubbing?slug=${encodeURIComponent(slug)}&episode=${encodeURIComponent(ep)}`,
+                {
+                    headers: getDefaultHeaders(`/movie/${slug}`),
+                    timeout: timeoutMs
+                }
+            );
+            if (resp.status === 200 && resp.data && typeof resp.data === "object") {
+                recordSuccess();
+                if (resp.data.available && resp.data.audioUrl) {
+                    const safePath = validateHieugaphimAudioPath(resp.data.audioUrl);
+                    if (safePath) {
+                        const parts = Array.isArray(resp.data.parts)
+                            ? resp.data.parts
+                                  .map((pt) => {
+                                      const ptPath = validateHieugaphimAudioPath(pt?.audio_url || pt?.audioUrl || "");
+                                      if (!ptPath) return null;
+                                      const pProxy = `/api/hieugaphim/audio?path=${encodeURIComponent(ptPath)}`;
+                                      return {
+                                          start_sec: Number(pt.start_sec) || 0,
+                                          end_sec: Number(pt.end_sec) || 0,
+                                          rawAudioPath: ptPath,
+                                          audioUrl: hostUrl ? `${hostUrl}${pProxy}` : pProxy
+                                      };
+                                  })
+                                  .filter(Boolean)
+                            : [];
+                        const proxyPath = `/api/hieugaphim/audio?path=${encodeURIComponent(safePath)}`;
+                        return {
+                            available: true,
+                            slug,
+                            episode: String(resp.data.episode || ep),
+                            availableEpisodes: Array.isArray(resp.data.availableEpisodes)
+                                ? resp.data.availableEpisodes.map(String)
+                                : [],
+                            title: String(resp.data.title || slug),
+                            voice: String(resp.data.voice || "Trúc Ly (AI Studio)"),
+                            delay: Number.isFinite(Number(resp.data.delay)) ? Number(resp.data.delay) : 0.4,
+                            adOffset: Number.isFinite(Number(resp.data.adOffset)) ? Number(resp.data.adOffset) : 0,
+                            adStart: Number.isFinite(Number(resp.data.adStart)) ? Number(resp.data.adStart) : 0,
+                            rawAudioPath: safePath,
+                            audioUrl: hostUrl ? `${hostUrl}${proxyPath}` : proxyPath,
+                            parts
+                        };
+                    }
+                }
+                return {
+                    available: false,
+                    slug,
+                    episode: ep,
+                    availableEpisodes: Array.isArray(resp.data.availableEpisodes)
+                        ? resp.data.availableEpisodes.map(String)
+                        : []
+                };
+            }
+        } catch {
+            recordFailure();
+        }
+        return null;
+    };
+
+    let bestPartial = null;
+    for (const slug of finalCandidates) {
+        for (const ep of epCandidates) {
+            const res = await probeOne(slug, ep);
+            if (res && res.available) {
+                cacheSet(cacheKey, res, CACHE_TTL.aiDub);
+                return res;
+            }
+            if (res && res.availableEpisodes && res.availableEpisodes.length > 0 && !bestPartial) {
+                bestPartial = res;
+            }
+            if (res && Array.isArray(res.availableEpisodes) && res.availableEpisodes.length === 0) {
+                break;
+            }
+        }
+    }
+
+    const notFound = bestPartial || { available: false, slug: primarySlug, episode: epNorm, availableEpisodes: [] };
+    cacheSet(cacheKey, notFound, 45 * 1000);
+    return notFound;
+}
+
+/**
+ * Fetches extra playback streams from HieuGaPhim's TopPhim & Motchill aggregators.
+ */
+async function fetchHieugaphimStreams({
+    slug = "",
+    name = "",
+    originName = "",
+    episode = "1",
+    timeoutMs = 5000
+} = {}) {
+    const cleanSlug = sanitizeSlug(slug) || slugifyVietnamese(name);
+    if (!cleanSlug) return [];
+
+    const epNum = parseInt(String(episode || "1").replace(/\D/g, ""), 10) || 1;
+    const cacheKey = `hg_streams_${cleanSlug}_${epNum}`;
+    const cached = cacheGet(cacheKey);
+    if (cached) return cached;
+    if (isCircuitOpen()) return [];
+
+    const streams = [];
+    const seenUrls = new Set();
+
+    const pushStream = (url, label, isEmbed = false, extra = {}) => {
+        const cleanUrl = String(url || "").trim();
+        if (!cleanUrl || !/^https?:\/\//i.test(cleanUrl) || seenUrls.has(cleanUrl)) return;
+        seenUrls.add(cleanUrl);
+        streams.push({
+            name: `✨ HieuGaPhim • ${label}`,
+            title: `${name || cleanSlug}${isEmbed ? " [Embed]" : " [HLS Trực Tiếp]"} • HieuGaPhim`,
+            url: cleanUrl,
+            isEmbed,
+            source: "HieuGaPhim",
+            sourceTag: "HieuGaPhim",
+            behaviorHints: {
+                notWebReady: false,
+                bingeGroup: `hieugaphim-${cleanSlug}`
+            },
+            ...extra
+        });
+    };
+
+    try {
+        const thParams = new URLSearchParams({ slug: cleanSlug });
+        if (name) thParams.set("name", String(name).trim());
+        if (originName) thParams.set("origin", String(originName).trim());
+
+        const [thRes, mcRes] = await Promise.allSettled([
+            httpClient.get(`/api/tophim?${thParams.toString()}`, {
+                headers: getDefaultHeaders(`/movie/${cleanSlug}`),
+                timeout: timeoutMs
+            }),
+            httpClient.get(`/api/motchill?slug=${encodeURIComponent(cleanSlug)}`, {
+                headers: getDefaultHeaders(`/movie/${cleanSlug}`),
+                timeout: timeoutMs
+            })
+        ]);
+
+        // 1. Parse TopPhim detail streams
+        if (thRes.status === "fulfilled" && thRes.value?.status === 200 && thRes.value?.data?.detail) {
+            recordSuccess();
+            const detail = thRes.value.data.detail;
+            const epServers = Array.isArray(detail.episodes) ? detail.episodes : [];
+            for (const srv of epServers) {
+                const srvName = String(srv?.server_name || "TopPhim").trim();
+                const list = Array.isArray(srv?.server_data) ? srv.server_data : [];
+                const targetEp =
+                    list.find((e) => {
+                        const n = parseInt(String(e?.name || e?.slug || "").replace(/\D/g, ""), 10);
+                        return n === epNum;
+                    }) ||
+                    (epNum === 1 ? list[0] : null);
+                if (!targetEp) continue;
+                if (targetEp.link_m3u8) {
+                    pushStream(targetEp.link_m3u8, `TopPhim (${srvName}) • HLS`, false);
+                }
+                if (targetEp.link_embed) {
+                    pushStream(targetEp.link_embed, `TopPhim (${srvName}) • Dự phòng`, true);
+                }
+            }
+        }
+
+        // 2. Parse Motchill streams (streamvsmov / cloudbeta / loadvid / streamc)
+        if (
+            mcRes.status === "fulfilled" &&
+            mcRes.value?.status === 200 &&
+            mcRes.value?.data?.status &&
+            Array.isArray(mcRes.value?.data?.episodes)
+        ) {
+            recordSuccess();
+            const eps = mcRes.value.data.episodes;
+            const targetEp =
+                eps.find((e) => {
+                    const n = parseInt(String(e?.name || e?.slug || "").replace(/\D/g, ""), 10);
+                    return n === epNum;
+                }) ||
+                (epNum === 1 ? eps[0] : null);
+            if (targetEp) {
+                if (Array.isArray(targetEp.streamvsmov)) {
+                    for (const u of targetEp.streamvsmov) {
+                        pushStream(u, "VSMOV Fast", !/\.m3u8/i.test(String(u)));
+                    }
+                }
+                if (targetEp.cloudbeta) {
+                    pushStream(targetEp.cloudbeta, "CloudBeta VIP", true);
+                }
+                if (targetEp.loadvid) {
+                    pushStream(targetEp.loadvid, "LoadVid HD", true);
+                }
+                if (targetEp.streamc) {
+                    pushStream(targetEp.streamc, "StreamC HD", true);
+                }
+            }
+        }
+    } catch {
+        recordFailure();
+    }
+
+    cacheSet(cacheKey, streams, CACHE_TTL.streams);
+    return streams;
+}
+
+module.exports = {
+    HIEUGAPHIM_ORIGIN,
+    USER_AGENT,
+    httpsAgent,
+    buildDailyCookie,
+    getDefaultHeaders,
+    sanitizeSlug,
+    slugifyVietnamese,
+    sanitizeEpisode,
+    validateHieugaphimAudioPath,
+    getStudioAiDubPool,
+    fetchHieugaphimBxh,
+    fetchHieugaphimCatalog,
+    searchHieugaphim,
+    fetchHieugaphimAiDubTrack,
+    fetchHieugaphimStreams
+};

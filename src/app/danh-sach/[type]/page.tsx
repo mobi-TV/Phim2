@@ -25,6 +25,9 @@ const TYPE_TITLES: Record<string, string> = {
   'phim-thuyet-minh': 'Phim Thuyết Minh',
   'phim-long-tieng': 'Phim Lồng Tiếng',
   'phim-vietsub': 'Phim Phụ Đề (Vietsub)',
+  'kho-auraflix': 'Kho Phim AuraFlix VIP (ViCDN FHD)',
+  'kho-hieugaphim': 'Kho HieuGaPhim • Thuyết Minh AI Studio',
+  'kho-film4k': 'Kho Phim Film4K Ultra HD',
 };
 
 export default async function BrowseTypePage({ params, searchParams }: BrowseTypePageProps) {

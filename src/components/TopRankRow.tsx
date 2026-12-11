@@ -65,6 +65,7 @@ export default function TopRankRow({ title, movies }: TopRankRowProps) {
                 ophim: 'OPhim',
                 hieugaphim: 'HieuGa',
                 phimhd: 'PhimHD',
+                auraflix: 'AuraFlix',
               };
               const srcList = Array.isArray(movie.sources) && movie.sources.length > 0 ? movie.sources : ['kkphim'];
               const labels = srcList.map((s) => shortNamesMap[s] || s);

@@ -96,6 +96,12 @@ export async function GET(request: NextRequest) {
   const videoId =
     videoIdRaw && /^[a-zA-Z0-9_.:/=-]+$/.test(videoIdRaw) ? videoIdRaw : undefined;
 
+  const tmdbRaw = (searchParams.get('tmdbId') || '').trim();
+  const tmdbId = /^\d{1,10}$/.test(tmdbRaw) ? tmdbRaw : undefined;
+
+  const imdbRaw = (searchParams.get('imdbId') || '').trim().toLowerCase();
+  const imdbId = /^tt\d{4,12}$/.test(imdbRaw) ? imdbRaw : undefined;
+
   try {
     const result = await fetchEpisodesFromSource(slug, source, {
       title: title || undefined,
@@ -104,6 +110,8 @@ export async function GET(request: NextRequest) {
       mediaType,
       episode: episodeRaw || undefined,
       videoId,
+      tmdbId,
+      imdbId,
     });
     return NextResponse.json({
       ok: result.ok,
