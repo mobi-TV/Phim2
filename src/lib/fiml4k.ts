@@ -2,6 +2,8 @@ import { MovieDetailResponse, MovieItem, MovieServer } from '@/types/movie';
 
 export const FIML4K_ORIGIN = 'https://fiml4k.fun';
 export const FIML4K_HOST = 'fiml4k.fun';
+export const FIML4K_MIRRORS = ['https://fiml4k.fun', 'https://film4k.pl'] as const;
+export const FIML4K_ALLOWED_HOSTS = new Set(['fiml4k.fun', 'film4k.pl']);
 export const FIML4K_USER_AGENT =
   'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36';
 
@@ -172,7 +174,7 @@ export function validateFiml4kPath(rawInput: string, basePath?: string): string 
   if (s.startsWith('http://') || s.startsWith('https://')) {
     try {
       const parsed = new URL(s);
-      if (parsed.protocol !== 'https:' || parsed.hostname.toLowerCase() !== FIML4K_HOST) {
+      if (parsed.protocol !== 'https:' || !FIML4K_ALLOWED_HOSTS.has(parsed.hostname.toLowerCase())) {
         return '';
       }
       s = parsed.pathname + parsed.search;
@@ -182,7 +184,7 @@ export function validateFiml4kPath(rawInput: string, basePath?: string): string 
   } else if (!s.startsWith('/') && basePath && basePath.startsWith('/')) {
     try {
       const resolved = new URL(s, `${FIML4K_ORIGIN}${basePath}`);
-      if (resolved.hostname.toLowerCase() !== FIML4K_HOST) return '';
+      if (!FIML4K_ALLOWED_HOSTS.has(resolved.hostname.toLowerCase())) return '';
       s = resolved.pathname + resolved.search;
     } catch {
       return '';
@@ -194,7 +196,7 @@ export function validateFiml4kPath(rawInput: string, basePath?: string): string 
 
   try {
     const check = new URL(s, FIML4K_ORIGIN);
-    if (check.hostname.toLowerCase() !== FIML4K_HOST) return '';
+    if (!FIML4K_ALLOWED_HOSTS.has(check.hostname.toLowerCase())) return '';
     const p = check.pathname;
     if (!p.startsWith('/api/hls/') && !p.startsWith('/api/parts/') && !p.startsWith('/api/subs/')) {
       return '';
@@ -396,66 +398,87 @@ export function normalizeFiml4kToMovieItem(item: any): MovieItem | null {
   };
 }
 
-async function fetchFiml4kJson(pathname: string, params: Record<string, string | number> = {}, timeoutMs = 4800): Promise<any | null> {
-  if (isCircuitOpen()) return null;
-  const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(), timeoutMs);
-  try {
-    const u = new URL(pathname, FIML4K_ORIGIN);
-    for (const [k, v] of Object.entries(params)) {
-      if (v !== undefined && v !== '') u.searchParams.set(k, String(v));
-    }
-    const res = await fetch(u.toString(), {
-      signal: controller.signal,
-      cache: 'no-store',
-      headers: {
-        'User-Agent': FIML4K_USER_AGENT,
-        Accept: 'application/json, text/plain, */*',
-        Referer: `${FIML4K_ORIGIN}/`,
-        Origin: FIML4K_ORIGIN,
-      },
-    });
-    clearTimeout(timer);
-    if (res.status >= 200 && res.status < 300) {
-      const data = await res.json();
-      if (data && typeof data === 'object') {
-        noteSuccess();
-        return data;
-      }
-    } else if (res.status >= 500 || res.status === 429) {
-      noteFailure();
-    }
-    return null;
-  } catch {
-    clearTimeout(timer);
-    noteFailure();
-    return null;
+function getConfiguredFiml4kOrigins(): string[] {
+  const origins: string[] = [...FIML4K_MIRRORS];
+  const customProxy = typeof process !== 'undefined' ? (process.env.FIML4K_PROXY_URL || '').trim() : '';
+  if (customProxy && /^https?:\/\//i.test(customProxy)) {
+    origins.unshift(customProxy.replace(/\/+$/, ''));
   }
+  return origins;
 }
 
-async function fetchFiml4kText(validPath: string, timeoutMs = 4200): Promise<string | null> {
+export function buildFiml4kFetchHeaders(origin: string, accept = 'application/json, text/plain, */*'): Record<string, string> {
+  return {
+    'User-Agent': FIML4K_USER_AGENT,
+    Accept: accept,
+    'Accept-Language': 'vi-VN,vi;q=0.9,en-US;q=0.8,en;q=0.7',
+    Referer: `${origin}/`,
+  };
+}
+
+async function fetchFiml4kJson(pathname: string, params: Record<string, string | number> = {}, timeoutMs = 5200): Promise<any | null> {
+  if (isCircuitOpen()) return null;
+  const origins = getConfiguredFiml4kOrigins();
+  const perOriginTimeout = Math.max(2400, Math.min(timeoutMs, Math.ceil(timeoutMs / (origins.length > 1 ? 1.35 : 1))));
+
+  let sawHardBlock = false;
+  for (const origin of origins) {
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), perOriginTimeout);
+    try {
+      const u = new URL(pathname, origin);
+      for (const [k, v] of Object.entries(params)) {
+        if (v !== undefined && v !== '') u.searchParams.set(k, String(v));
+      }
+      const res = await fetch(u.toString(), {
+        signal: controller.signal,
+        cache: 'no-store',
+        headers: buildFiml4kFetchHeaders(origin, 'application/json, text/plain, */*'),
+      });
+      clearTimeout(timer);
+      if (res.status >= 200 && res.status < 300) {
+        const data = await res.json();
+        if (data && typeof data === 'object' && !data.error) {
+          noteSuccess();
+          return data;
+        }
+      } else if (res.status === 403) {
+        sawHardBlock = true;
+      } else if (res.status >= 500 || res.status === 429) {
+        noteFailure();
+      }
+    } catch {
+      clearTimeout(timer);
+    }
+  }
+  if (sawHardBlock) noteFailure();
+  return null;
+}
+
+async function fetchFiml4kText(validPath: string, timeoutMs = 4500): Promise<string | null> {
   const safePath = validateFiml4kPath(validPath);
   if (!safePath) return null;
-  const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(), timeoutMs);
-  try {
-    const res = await fetch(`${FIML4K_ORIGIN}${safePath}`, {
-      signal: controller.signal,
-      cache: 'no-store',
-      headers: {
-        'User-Agent': FIML4K_USER_AGENT,
-        Accept: '*/*',
-        Referer: `${FIML4K_ORIGIN}/`,
-        Origin: FIML4K_ORIGIN,
-      },
-    });
-    clearTimeout(timer);
-    if (!res.ok) return null;
-    return await res.text();
-  } catch {
-    clearTimeout(timer);
-    return null;
+  const origins = getConfiguredFiml4kOrigins();
+  const perOriginTimeout = Math.max(2200, Math.min(timeoutMs, Math.ceil(timeoutMs / (origins.length > 1 ? 1.35 : 1))));
+
+  for (const origin of origins) {
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), perOriginTimeout);
+    try {
+      const res = await fetch(`${origin}${safePath}`, {
+        signal: controller.signal,
+        cache: 'no-store',
+        headers: buildFiml4kFetchHeaders(origin, '*/*'),
+      });
+      clearTimeout(timer);
+      if (res.ok) {
+        return await res.text();
+      }
+    } catch {
+      clearTimeout(timer);
+    }
   }
+  return null;
 }
 
 /**

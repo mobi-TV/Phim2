@@ -4,6 +4,7 @@ import React, { useEffect, useState } from 'react';
 import Link from 'next/link';
 import { MovieDetailResponse } from '@/types/movie';
 import { getMovieDetail } from '@/lib/api';
+import { clientFetchFiml4kDetail } from '@/lib/fiml4kClientBridge';
 import WatchClient from '@/components/WatchClient';
 
 interface WatchFallbackProps {
@@ -26,23 +27,29 @@ export default function WatchFallback({
     setLoading(true);
     setFailed(false);
 
-    getMovieDetail(slug)
-      .then((res) => {
+    (async () => {
+      try {
+        const res = await getMovieDetail(slug);
         if (!isMounted) return;
         if (res && res.movie && res.episodes && res.episodes.length > 0) {
           setData(res);
-        } else {
-          setFailed(true);
+          return;
         }
-      })
-      .catch(() => {
+      } catch {}
+
+      try {
+        const f4kRes = await clientFetchFiml4kDetail(slug);
         if (!isMounted) return;
-        setFailed(true);
-      })
-      .finally(() => {
-        if (!isMounted) return;
-        setLoading(false);
-      });
+        if (f4kRes && f4kRes.movie && f4kRes.episodes && f4kRes.episodes.length > 0) {
+          setData(f4kRes);
+          return;
+        }
+      } catch {}
+
+      if (isMounted) setFailed(true);
+    })().finally(() => {
+      if (isMounted) setLoading(false);
+    });
 
     return () => {
       isMounted = false;

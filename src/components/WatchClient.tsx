@@ -7,6 +7,11 @@ import { MovieItem, MovieServer } from '@/types/movie';
 import { useWatchHistory } from '@/hooks/useWatchHistory';
 import { useMyList } from '@/hooks/useMyList';
 import { getImageUrl, SourceType, SOURCES, fetchEpisodesFromSource } from '@/lib/api';
+import {
+  clientFetchFiml4kEpisodesForWatch,
+  resolveFiml4kHlsViaClientBridge,
+  revokeFiml4kBlobUrls,
+} from '@/lib/fiml4kClientBridge';
 import VideoPlayer, { PlayerEngine, ConcretePlayerEngine, PlayerSubtitleCue } from '@/components/VideoPlayer';
 import type { AdBreakInterval } from '@/lib/hlsAdFilter';
 import {
@@ -309,7 +314,79 @@ export default function WatchClient({
   // Compute URLs (never wrap non-KKPhim URLs into player.phimapi.com; never pass lazy phimhd:// to VideoPlayer)
   const rawM3u8Url = currentEpisode?.link_m3u8 || '';
   const isLazyPhimHd = activeSource === 'phimhd' && rawM3u8Url.startsWith('phimhd://');
-  const m3u8Url = isLazyPhimHd ? '' : rawM3u8Url;
+  const [forcedFiml4kBridgeUrl, setForcedFiml4kBridgeUrl] = useState<string>('');
+  const isFiml4kClientBridge =
+    rawM3u8Url.startsWith('/api/fiml4k/hls?') &&
+    (rawM3u8Url.includes('clientBridge=1') || forcedFiml4kBridgeUrl === rawM3u8Url);
+
+  const [fiml4kBlobState, setFiml4kBlobState] = useState<{
+    sourceUrl: string;
+    blobUrl: string;
+    allBlobs: string[];
+  } | null>(null);
+  const [fiml4kBridgeResolving, setFiml4kBridgeResolving] = useState<boolean>(false);
+  const fiml4kBlobsRef = useRef<string[]>([]);
+
+  useEffect(() => {
+    if (!isFiml4kClientBridge) {
+      setFiml4kBridgeResolving(false);
+      return;
+    }
+
+    let cancelled = false;
+    setFiml4kBridgeResolving(true);
+    setResolveError(null);
+
+    resolveFiml4kHlsViaClientBridge(rawM3u8Url)
+      .then((res) => {
+        if (cancelled) {
+          if (res?.createdBlobUrls?.length) revokeFiml4kBlobUrls(res.createdBlobUrls);
+          return;
+        }
+        if (res?.blobMasterUrl) {
+          if (fiml4kBlobsRef.current.length > 0) {
+            revokeFiml4kBlobUrls(fiml4kBlobsRef.current);
+          }
+          fiml4kBlobsRef.current = res.createdBlobUrls;
+          setFiml4kBlobState({
+            sourceUrl: rawM3u8Url,
+            blobUrl: res.blobMasterUrl,
+            allBlobs: res.createdBlobUrls,
+          });
+        } else {
+          setResolveError('Không thể tải luồng phát Film4K trực tiếp trên trình duyệt.');
+        }
+      })
+      .catch(() => {
+        if (!cancelled) {
+          setResolveError('Lỗi kết nối khi tải luồng Film4K.');
+        }
+      })
+      .finally(() => {
+        if (!cancelled) setFiml4kBridgeResolving(false);
+      });
+
+    return () => {
+      cancelled = true;
+    };
+  }, [isFiml4kClientBridge, rawM3u8Url]);
+
+  useEffect(() => {
+    return () => {
+      if (fiml4kBlobsRef.current.length > 0) {
+        revokeFiml4kBlobUrls(fiml4kBlobsRef.current);
+        fiml4kBlobsRef.current = [];
+      }
+    };
+  }, []);
+
+  const m3u8Url = isLazyPhimHd
+    ? ''
+    : isFiml4kClientBridge
+    ? fiml4kBlobState?.sourceUrl === rawM3u8Url
+      ? fiml4kBlobState.blobUrl
+      : ''
+    : rawM3u8Url;
   const m3u8UrlRef = useRef<string>(m3u8Url);
   useEffect(() => {
     m3u8UrlRef.current = m3u8Url;
@@ -887,13 +964,21 @@ export default function WatchClient({
         let isOk = Boolean(data.ok);
         let episodes = data.ok ? data.episodes : [];
 
-        // If server proxy returned false for nguonc or ophim (datacenter IP block / origin stop),
-        // fallback to client-side direct fetch in user's browser with full TMDB/title matching opts.
+        // If server proxy returned false for nguonc, ophim, or film4k (datacenter IP block on Vercel/cloud),
+        // fallback to client-side fetch in viewer's own residential browser.
         if (!isOk && (sourceId === 'nguonc' || sourceId === 'ophim')) {
           try {
             const clientRes = await fetchEpisodesFromSource(movie.slug, sourceId, matchOpts);
             if (clientRes.ok && clientRes.episodes && clientRes.episodes.length > 0) {
               episodes = clientRes.episodes;
+              isOk = true;
+            }
+          } catch {}
+        } else if (!isOk && sourceId === 'film4k') {
+          try {
+            const f4kClientEps = await clientFetchFiml4kEpisodesForWatch(movie.slug, matchOpts);
+            if (f4kClientEps.length > 0) {
+              episodes = f4kClientEps;
               isOk = true;
             }
           } catch {}
@@ -932,6 +1017,26 @@ export default function WatchClient({
                 )
               );
               return clientRes.episodes;
+            }
+          } catch {}
+        } else if (sourceId === 'film4k') {
+          try {
+            const f4kClientEps = await clientFetchFiml4kEpisodesForWatch(movie.slug, matchOpts);
+            if (f4kClientEps.length > 0) {
+              const ping = `${Date.now() - startTime}ms`;
+              setSources((prev) =>
+                prev.map((s) =>
+                  s.id === sourceId
+                    ? {
+                        ...s,
+                        status: 'ok',
+                        ping,
+                        episodes: f4kClientEps,
+                      }
+                    : s
+                )
+              );
+              return f4kClientEps;
             }
           } catch {}
         }
@@ -1278,7 +1383,10 @@ export default function WatchClient({
                 Đang tìm luồng phát phù hợp cho bộ phim này.
               </p>
             </div>
-          ) : resolvingEpisode || (isLazyPhimHd && !resolveError) ? (
+          ) : resolvingEpisode ||
+            fiml4kBridgeResolving ||
+            (isLazyPhimHd && !resolveError) ||
+            (isFiml4kClientBridge && !m3u8Url && !resolveError) ? (
             <div
               style={{
                 width: '100%',
@@ -1297,7 +1405,9 @@ export default function WatchClient({
                 style={{ color: '#e50914', fontSize: '2.2rem', marginBottom: '14px' }}
               ></i>
               <h3 style={{ fontSize: '1.05rem', fontWeight: 800, color: '#fff', marginBottom: '6px' }}>
-                Đang tải luồng PhimHD ({currentEpisode?.name || 'Tập phim'})...
+                {isFiml4kClientBridge
+                  ? `Đang kết nối luồng Film4K (${currentEpisode?.name || 'Full'})...`
+                  : `Đang tải luồng PhimHD (${currentEpisode?.name || 'Tập phim'})...`}
               </h3>
             </div>
           ) : resolveError ? (
@@ -1431,6 +1541,11 @@ export default function WatchClient({
               onRequestEngineChange={handleSelectEngine}
               onResolvedEngineChange={setResolvedAutoEngine}
               onRequestSwitchSource={handleAutoSwitchWorkingSource}
+              onHlsFatalError={() => {
+                if (rawM3u8Url.startsWith('/api/fiml4k/hls?') && !isFiml4kClientBridge) {
+                  setForcedFiml4kBridgeUrl(rawM3u8Url);
+                }
+              }}
             />
           )}
         </div>

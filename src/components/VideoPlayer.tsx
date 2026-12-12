@@ -118,6 +118,7 @@ interface VideoPlayerProps {
   onRequestEngineChange?: (nextEngine: PlayerEngine) => void;
   onResolvedEngineChange?: (resolved: ConcretePlayerEngine) => void;
   onRequestSwitchSource?: () => void;
+  onHlsFatalError?: () => void;
 }
 
 const PNG_SIG = [0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a];
@@ -425,6 +426,7 @@ export default function VideoPlayer({
   onRequestEngineChange,
   onResolvedEngineChange,
   onRequestSwitchSource,
+  onHlsFatalError,
 }: VideoPlayerProps) {
   const videoRef = useRef<HTMLVideoElement>(null);
   const externalVideoRef = useRef<HTMLVideoElement | null>(null);
@@ -1002,6 +1004,7 @@ export default function VideoPlayer({
         if (officialPlayerUrl) {
           setFallbackToEmbed(true);
         } else {
+          onHlsFatalError?.();
           setHlsError('Luồng HLS hiện không phản hồi từ máy chủ nguồn này. Hãy thử đổi trình phát hoặc chuyển sang nguồn khác.');
         }
         setLoading(false);
@@ -1702,6 +1705,10 @@ export default function VideoPlayer({
           }}
           onNextEpisode={onNextEpisode}
           onFatalError={() => {
+            if (m3u8Url?.startsWith('/api/fiml4k/hls?') && onHlsFatalError) {
+              onHlsFatalError();
+              return;
+            }
             // In Auto mode (or manual Exo mode), seamlessly hand off to ArtPlayer Pro (hls.js)
             if (engine === 'auto') {
               setAutoStep(1);
@@ -1811,6 +1818,10 @@ export default function VideoPlayer({
             if (onNextEpisode) onNextEpisode();
           }}
           onFatalError={() => {
+            if (m3u8Url?.startsWith('/api/fiml4k/hls?') && onHlsFatalError) {
+              onHlsFatalError();
+              return;
+            }
             if (engine === 'auto') {
               setAutoStep(2);
             } else if (officialPlayerUrl) {

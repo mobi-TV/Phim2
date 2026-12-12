@@ -1,6 +1,7 @@
 import { notFound } from 'next/navigation';
 import { getMoviesByType, slimMovieCard } from '@/lib/api';
 import BrowseMoviesView from '@/components/BrowseMoviesView';
+import Film4kCatalogSection from '@/components/Film4kCatalogSection';
 
 export const revalidate = 180;
 
@@ -46,8 +47,26 @@ export default async function BrowseTypePage({ params, searchParams }: BrowseTyp
 
   const movies = data.data.items.map((m) => slimMovieCard(m));
   const title = TYPE_TITLES[type] || data.data.titlePage || 'Danh sách phim';
-  const totalItems = data.data.params?.pagination?.totalItems || 200;
+  const rawTotal = data.data.params?.pagination?.totalItems;
+  const totalItems = typeof rawTotal === 'number' && rawTotal > 0 ? rawTotal : movies.length;
   const totalPages = Math.max(1, data.data.params?.pagination?.pageRanges || Math.ceil(totalItems / 20));
+
+  if (type === 'kho-film4k') {
+    return (
+      <Film4kCatalogSection
+        title={title}
+        initialMovies={movies}
+        initialTotalItems={totalItems}
+        currentPage={currentPage}
+        initialTotalPages={totalPages}
+        basePath={`/danh-sach/${type}`}
+        initialSort={sort}
+        initialYear={year}
+        initialLang={lang}
+      />
+    );
+  }
+
   return (
     <section className="browse" id="browse" style={{ display: 'block', paddingTop: 84 }}>
       <div

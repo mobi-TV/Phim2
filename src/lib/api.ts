@@ -1769,7 +1769,7 @@ export async function getMoviesByType(type: string, page: number = 1): Promise<M
   }
 
   if (type === 'kho-film4k') {
-    const res = await fetchFiml4kCatalog({ page, limit: 24, timeoutMs: 4200 });
+    const res = await fetchFiml4kCatalog({ page, limit: 24, timeoutMs: 7500 });
     const safe = filterSafeMovies(res.items);
     const merged = mergeMultiSourceCatalogs([{ source: 'film4k', items: safe }]);
     return {
