@@ -84,6 +84,7 @@ export default async function GenrePage({ params, searchParams }: GenrePageProps
         initialSort={sort}
         initialYear={year}
         initialLang={lang}
+        enrichTarget={{ kind: 'the-loai', slug, page: currentPage }}
       />
     </section>
   );

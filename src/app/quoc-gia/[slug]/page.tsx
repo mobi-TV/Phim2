@@ -59,6 +59,7 @@ export default async function CountryPage({ params, searchParams }: CountryPageP
         initialSort={sort}
         initialYear={year}
         initialLang={lang}
+        enrichTarget={{ kind: 'quoc-gia', slug, page: currentPage }}
       />
     </section>
   );

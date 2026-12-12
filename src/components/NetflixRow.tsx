@@ -1,21 +1,43 @@
 'use client';
 
-import React from 'react';
+import React, { useEffect, useState } from 'react';
 import Link from 'next/link';
 import { MovieItem } from '@/types/movie';
 import NetflixMovieCard from './NetflixMovieCard';
 import { useDraggableScroll } from '@/hooks/useDraggableScroll';
+import { CatalogEnrichTarget, clientEnrichMissingSources } from '@/lib/clientCatalogEnricher';
 
 interface NetflixRowProps {
   title: string;
   viewAllLink?: string;
   movies: MovieItem[];
+  enrichTarget?: CatalogEnrichTarget;
 }
 
-export default function NetflixRow({ title, viewAllLink, movies }: NetflixRowProps) {
+export default function NetflixRow({ title, viewAllLink, movies, enrichTarget }: NetflixRowProps) {
   const { ref: sliderRef, scroll, isGrabbing } = useDraggableScroll<HTMLDivElement>();
+  const [displayMovies, setDisplayMovies] = useState<MovieItem[]>(movies);
 
-  if (!movies || movies.length === 0) return null;
+  useEffect(() => {
+    setDisplayMovies(movies);
+  }, [movies]);
+
+  useEffect(() => {
+    if (!enrichTarget || !movies || movies.length === 0) return;
+    let cancelled = false;
+    clientEnrichMissingSources(movies, enrichTarget)
+      .then((enriched) => {
+        if (!cancelled && enriched && enriched.length > 0) {
+          setDisplayMovies(enriched);
+        }
+      })
+      .catch(() => {});
+    return () => {
+      cancelled = true;
+    };
+  }, [movies, enrichTarget]);
+
+  if (!displayMovies || displayMovies.length === 0) return null;
 
   return (
     <section className="row">
@@ -56,7 +78,7 @@ export default function NetflixRow({ title, viewAllLink, movies }: NetflixRowPro
           }}
         >
           <div className="row__track" style={{ display: 'flex', gap: 10 }}>
-            {movies.map((movie, idx) => (
+            {displayMovies.map((movie, idx) => (
               <NetflixMovieCard key={`${movie.slug || 'movie'}-${idx}`} movie={movie} />
             ))}
           </div>

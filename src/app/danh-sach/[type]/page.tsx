@@ -95,6 +95,7 @@ export default async function BrowseTypePage({ params, searchParams }: BrowseTyp
         initialSort={sort}
         initialYear={year}
         initialLang={lang}
+        enrichTarget={{ kind: 'danh-sach', slug: type, page: currentPage }}
       />
     </section>
   );

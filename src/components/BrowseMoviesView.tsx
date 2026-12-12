@@ -5,6 +5,7 @@ import { MovieItem } from '@/types/movie';
 import { getMovieAudioType } from '@/lib/api';
 import BrowseCard from '@/components/BrowseCard';
 import { Pagination } from '@/components/Pagination';
+import { CatalogEnrichTarget, clientEnrichMissingSources } from '@/lib/clientCatalogEnricher';
 
 interface BrowseMoviesViewProps {
   initialMovies: MovieItem[];
@@ -14,6 +15,7 @@ interface BrowseMoviesViewProps {
   initialSort?: string;
   initialYear?: string;
   initialLang?: string;
+  enrichTarget?: CatalogEnrichTarget;
 }
 
 export default function BrowseMoviesView({
@@ -24,10 +26,31 @@ export default function BrowseMoviesView({
   initialSort = 'default',
   initialYear = 'all',
   initialLang = 'all',
+  enrichTarget,
 }: BrowseMoviesViewProps) {
   const [sortBy, setSortBy] = useState<string>(initialSort);
   const [yearFilter, setYearFilter] = useState<string>(initialYear);
   const [langFilter, setLangFilter] = useState<string>(initialLang);
+  const [sourceMovies, setSourceMovies] = useState<MovieItem[]>(initialMovies);
+
+  useEffect(() => {
+    setSourceMovies(initialMovies);
+  }, [initialMovies]);
+
+  useEffect(() => {
+    if (!enrichTarget || !initialMovies || initialMovies.length === 0) return;
+    let cancelled = false;
+    clientEnrichMissingSources(initialMovies, { ...enrichTarget, page: currentPage })
+      .then((enriched) => {
+        if (!cancelled && enriched && enriched.length > 0) {
+          setSourceMovies(enriched);
+        }
+      })
+      .catch(() => {});
+    return () => {
+      cancelled = true;
+    };
+  }, [initialMovies, enrichTarget, currentPage]);
 
   // Sync state if props change (e.g. Navigation)
   useEffect(() => {
@@ -92,7 +115,7 @@ export default function BrowseMoviesView({
     let dub = 0;
     let sub = 0;
     const seen = new Set<string>();
-    for (const m of initialMovies) {
+    for (const m of sourceMovies) {
       const slug = (m.slug || '').trim();
       if (slug && seen.has(slug)) continue;
       if (slug) seen.add(slug);
@@ -100,12 +123,12 @@ export default function BrowseMoviesView({
       else sub++;
     }
     return { dub, sub, total: dub + sub };
-  }, [initialMovies]);
+  }, [sourceMovies]);
 
   // Process movies based on filter & sort
   const displayedMovies = useMemo(() => {
     const seen = new Set<string>();
-    let result = initialMovies.filter((m) => {
+    let result = sourceMovies.filter((m) => {
       const slug = (m.slug || '').trim();
       if (!slug) return true;
       if (seen.has(slug)) return false;
@@ -152,7 +175,7 @@ export default function BrowseMoviesView({
     }
 
     return result;
-  }, [initialMovies, sortBy, yearFilter, langFilter]);
+  }, [sourceMovies, sortBy, yearFilter, langFilter]);
 
   // Compute pagination basePath preserving sort & filter query params
   const paginationBasePath = useMemo(() => {

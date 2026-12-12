@@ -105,31 +105,52 @@ async function buildHomeSections(): Promise<HomeSections> {
   ]);
 
   const { animeSlugs, animeTitleKeys, animeMovies: rawAnimePool } = animeCatalog;
-  const { vip4kPool, auraflixPool, hieugaphimPool, vsmovNguoncPool, chinaAsiaPool } = exclusiveFeeds;
+  const { vip4kPool, film4kPool, nguoncPool, auraflixPool, hieugaphimPool, vsmovNguoncPool, chinaAsiaPool } =
+    exclusiveFeeds;
+
+  // Interleave dedicated Film4K & NguonC pools ahead of general pools so neither gets starved out of the top 12-20 slots
+  const interleavePools = (...lists: MovieItem[][]): MovieItem[] => {
+    const out: MovieItem[] = [];
+    const maxLen = lists.reduce((m, l) => Math.max(m, l.length), 0);
+    for (let i = 0; i < maxLen; i++) {
+      for (const l of lists) {
+        if (i < l.length) out.push(l[i]);
+      }
+    }
+    return out;
+  };
 
   const theaterRawPool = theaterRes?.data?.items || [];
-  const latestPool = [
-    ...(latestP1Res?.data?.items || []),
-    ...(latestP2Res?.data?.items || []),
-  ];
-  const singlePool = [
-    ...(singleP1Res?.data?.items || []),
-    ...(singleP2Res?.data?.items || []),
-  ];
-  const singleDubbedPool = [
-    ...(singleDubRes?.data?.items || []),
-    ...(thuyetMinhRes?.data?.items || []),
-    ...(longTiengRes?.data?.items || []),
-    ...singlePool,
-    ...hieugaphimPool,
-    ...vip4kPool,
-    ...vsmovNguoncPool,
-  ].filter((m) => isSingleMovieItem(m) && getMovieAudioType(m) === 'thuyet-minh');
+  const latestPool = interleavePools(
+    latestP1Res?.data?.items || [],
+    film4kPool,
+    nguoncPool,
+    latestP2Res?.data?.items || []
+  );
+  const singlePool = interleavePools(
+    singleP1Res?.data?.items || [],
+    film4kPool.filter(isSingleMovieItem),
+    nguoncPool.filter(isSingleMovieItem),
+    singleP2Res?.data?.items || []
+  );
+  const singleDubbedPool = interleavePools(
+    singleDubRes?.data?.items || [],
+    film4kPool.filter((m) => isSingleMovieItem(m) && getMovieAudioType(m) === 'thuyet-minh'),
+    nguoncPool.filter((m) => isSingleMovieItem(m) && getMovieAudioType(m) === 'thuyet-minh'),
+    thuyetMinhRes?.data?.items || [],
+    longTiengRes?.data?.items || [],
+    singlePool,
+    hieugaphimPool,
+    vip4kPool,
+    vsmovNguoncPool
+  ).filter((m) => isSingleMovieItem(m) && getMovieAudioType(m) === 'thuyet-minh');
 
-  const seriesPool = [
-    ...(seriesP1Res?.data?.items || []),
-    ...(seriesP2Res?.data?.items || []),
-  ];
+  const seriesPool = interleavePools(
+    seriesP1Res?.data?.items || [],
+    nguoncPool.filter(isSeriesMovieItem),
+    film4kPool.filter(isSeriesMovieItem),
+    seriesP2Res?.data?.items || []
+  );
   const actionPool = actionRes?.data?.items || [];
   const usUkPool = usUkRes?.data?.items || [];
   const koreaPool = koreaRes?.data?.items || [];
@@ -138,6 +159,8 @@ async function buildHomeSections(): Promise<HomeSections> {
   // Curate top-ranked blockbusters & chart-topping recent releases across ALL sources for Hero Billboard & Phim Bom Tấn
   const blockbusterSources: MovieItem[][] = [
     theaterRawPool,
+    film4kPool,
+    nguoncPool,
     vip4kPool,
     auraflixPool,
     hieugaphimPool,
@@ -288,9 +311,13 @@ async function buildHomeSections(): Promise<HomeSections> {
       chartTag: resolveChartTag(entry.movie, entry.poolHits),
     }));
 
-  // Curated Cinema / Theater pool (prioritizing verified theatrical releases with distinct backdrop + poster)
+  // Curated Cinema / Theater pool (prioritizing verified theatrical releases + Film4K & NguonC single movies)
   const theaterCuratedPool: MovieItem[] = [
-    ...theaterRawPool,
+    ...interleavePools(
+      theaterRawPool,
+      film4kPool.filter((m) => isSingleMovieItem(m)),
+      nguoncPool.filter((m) => isSingleMovieItem(m))
+    ),
     ...blockbusterPool.filter((m) => m.chieurap),
     ...vip4kPool.filter((m) => isSingleMovieItem(m)),
     ...auraflixPool.filter((m) => isSingleMovieItem(m)),
@@ -519,7 +546,7 @@ async function buildHomeSections(): Promise<HomeSections> {
 
 async function getHomeSections(): Promise<HomeSections> {
   const g = globalThis as any;
-  const cached: HomeCacheEntry | undefined = g.__nuiphimHomeCacheV2;
+  const cached: HomeCacheEntry | undefined = g.__nuiphimHomeCacheV3;
   const now = Date.now();
 
   if (cached) {
@@ -527,12 +554,12 @@ async function getHomeSections(): Promise<HomeSections> {
       return cached.data;
     }
     if (now < cached.staleExpiry) {
-      if (!g.__nuiphimHomeInflightV2) {
-        g.__nuiphimHomeInflightV2 = buildHomeSections()
+      if (!g.__nuiphimHomeInflightV3) {
+        g.__nuiphimHomeInflightV3 = buildHomeSections()
           .then((data) => {
             if (data.heroMovies.length > 0 || data.latestUnique.length > 0) {
               const t = Date.now();
-              g.__nuiphimHomeCacheV2 = {
+              g.__nuiphimHomeCacheV3 = {
                 data,
                 expiry: t + HOME_FRESH_TTL,
                 staleExpiry: t + HOME_STALE_TTL,
@@ -541,22 +568,22 @@ async function getHomeSections(): Promise<HomeSections> {
             return data;
           })
           .finally(() => {
-            g.__nuiphimHomeInflightV2 = null;
+            g.__nuiphimHomeInflightV3 = null;
           });
       }
       return cached.data;
     }
   }
 
-  if (g.__nuiphimHomeInflightV2) {
-    return g.__nuiphimHomeInflightV2;
+  if (g.__nuiphimHomeInflightV3) {
+    return g.__nuiphimHomeInflightV3;
   }
 
   const promise = buildHomeSections()
     .then((data) => {
       if (data.heroMovies.length > 0 || data.latestUnique.length > 0) {
         const t = Date.now();
-        g.__nuiphimHomeCacheV2 = {
+        g.__nuiphimHomeCacheV3 = {
           data,
           expiry: t + HOME_FRESH_TTL,
           staleExpiry: t + HOME_STALE_TTL,
@@ -565,10 +592,10 @@ async function getHomeSections(): Promise<HomeSections> {
       return data;
     })
     .finally(() => {
-      g.__nuiphimHomeInflightV2 = null;
+      g.__nuiphimHomeInflightV3 = null;
     });
 
-  g.__nuiphimHomeInflightV2 = promise;
+  g.__nuiphimHomeInflightV3 = promise;
   return promise;
 }
 
@@ -617,6 +644,7 @@ export default async function HomePage() {
             title="Phim mới cập nhật"
             viewAllLink="/danh-sach/phim-moi-cap-nhat"
             movies={latestUnique}
+            enrichTarget={{ kind: 'danh-sach', slug: 'phim-moi-cap-nhat', page: 1, limit: 20 }}
           />
         )}
 
@@ -626,6 +654,7 @@ export default async function HomePage() {
             title="Phim lẻ"
             viewAllLink="/danh-sach/phim-le"
             movies={singleUnique}
+            enrichTarget={{ kind: 'danh-sach', slug: 'phim-le', page: 1, limit: 20 }}
           />
         )}
 
@@ -635,6 +664,7 @@ export default async function HomePage() {
             title="Phim lẻ thuyết minh"
             viewAllLink="/danh-sach/phim-le-thuyet-minh"
             movies={singleDubbedUnique}
+            enrichTarget={{ kind: 'danh-sach', slug: 'phim-le-thuyet-minh', page: 1, limit: 20 }}
           />
         )}
 
@@ -644,6 +674,7 @@ export default async function HomePage() {
             title="Phim Bộ"
             viewAllLink="/danh-sach/phim-bo"
             movies={seriesUnique}
+            enrichTarget={{ kind: 'danh-sach', slug: 'phim-bo', page: 1, limit: 20 }}
           />
         )}
 
@@ -663,6 +694,7 @@ export default async function HomePage() {
             title="TV Shows & Truyền Hình Thực Tế"
             viewAllLink="/danh-sach/tv-shows"
             movies={tvShowsUnique}
+            enrichTarget={{ kind: 'danh-sach', slug: 'tv-shows', page: 1, limit: 20 }}
           />
         )}
 
@@ -672,6 +704,7 @@ export default async function HomePage() {
             title="Phim hoạt hình"
             viewAllLink="/danh-sach/hoat-hinh"
             movies={animeUnique}
+            enrichTarget={{ kind: 'danh-sach', slug: 'hoat-hinh', page: 1, limit: 20 }}
           />
         )}
       </main>

@@ -715,41 +715,80 @@ export async function fetchAuraflixEpisodesForWatch(
     title?: string;
     originName?: string;
     year?: number;
+    mediaType?: 'movie' | 'series';
   }
 ): Promise<MovieServer[]> {
   const cleanSlug = String(slug || '').trim().toLowerCase();
+  const targetKeys = [
+    normalizeMatchKey(opts?.title || ''),
+    normalizeMatchKey(opts?.originName || ''),
+  ].filter((k) => k.length >= 2);
+  const hasExplicitTitle = targetKeys.length > 0;
+
+  const isTitleCompatible = (candName?: string, candOrigin?: string, candYear?: number | string): boolean => {
+    if (opts?.year && candYear) {
+      const y = Number(candYear);
+      if (Number.isFinite(y) && y > 1950 && Math.abs(opts.year - y) > 2) return false;
+    }
+    if (!hasExplicitTitle) return true;
+    const itemKeys = [normalizeMatchKey(candName || ''), normalizeMatchKey(candOrigin || '')].filter(
+      (k) => k.length >= 2
+    );
+    if (itemKeys.length === 0) return false;
+    return targetKeys.some((t) =>
+      itemKeys.some(
+        (c) =>
+          t === c ||
+          (t.length >= 6 &&
+            c.length >= 6 &&
+            (t.includes(c) || c.includes(t)) &&
+            Math.min(t.length, c.length) / Math.max(t.length, c.length) >= 0.78)
+      )
+    );
+  };
+
+  const isServersTypeCompatible = (servers: MovieServer[]): boolean => {
+    if (servers.length === 0) return false;
+    if (opts?.mediaType === 'movie') {
+      const maxEps = Math.max(...servers.map((s) => s.server_data.length));
+      if (maxEps > 2) return false;
+    }
+    return true;
+  };
 
   // 1. Direct ViCDN slug
   if (/^(?:tv|mv|movie)-\d+/i.test(cleanSlug)) {
     const info = await fetchVicdnInfo(cleanSlug);
     if (info) {
       const servers = buildVicdnServers(info);
-      if (servers.length > 0) return servers;
+      if (isServersTypeCompatible(servers)) return servers;
     }
   }
 
   // 2. Direct AuraFlix CMS slug
   const cmsDirect = await fetchCmsDetail(cleanSlug);
-  if (cmsDirect) {
+  if (cmsDirect && isTitleCompatible(cmsDirect.title, cmsDirect.original_title, cmsDirect.release_year)) {
     const servers = buildCmsServers(cmsDirect);
-    if (servers.length > 0) return servers;
+    if (isServersTypeCompatible(servers)) return servers;
   }
 
   // 3. Cross-source fuzzy match against cached ViCDN 760-title catalog
   const catalog = await getAuraflixFullCatalog(3800);
-  const targetKeys = [
-    normalizeMatchKey(opts?.title || ''),
-    normalizeMatchKey(opts?.originName || ''),
-    normalizeMatchKey(cleanSlug.replace(/-/g, ' ')),
-  ].filter((k) => k.length >= 2);
+  const catalogTargetKeys =
+    targetKeys.length > 0 ? targetKeys : [normalizeMatchKey(cleanSlug.replace(/-/g, ' '))].filter((k) => k.length >= 2);
 
-  if (catalog.length > 0 && targetKeys.length > 0) {
+  if (catalog.length > 0 && catalogTargetKeys.length > 0) {
     const matched = catalog.find((item) => {
+      if (opts?.mediaType) {
+        const itemIsMovie = item.type === 'single' || item.type === 'movie';
+        if (opts.mediaType === 'movie' && !itemIsMovie) return false;
+        if (opts.mediaType === 'series' && itemIsMovie) return false;
+      }
       if (opts?.year && item.year && Math.abs(opts.year - item.year) > 2) return false;
       const itemKeys = [normalizeMatchKey(item.name), normalizeMatchKey(item.origin_name)].filter(
         (k) => k.length >= 2
       );
-      return targetKeys.some((t) =>
+      return catalogTargetKeys.some((t) =>
         itemKeys.some(
           (c) =>
             t === c ||
@@ -766,23 +805,30 @@ export async function fetchAuraflixEpisodesForWatch(
         const d = await fetchCmsDetail(matched.slug);
         if (d) {
           const s = buildCmsServers(d);
-          if (s.length > 0) return s;
+          if (isServersTypeCompatible(s)) return s;
         }
       } else {
         const info = await fetchVicdnInfo(matched.slug);
         if (info) {
           const s = buildVicdnServers(info);
-          if (s.length > 0) return s;
+          if (isServersTypeCompatible(s)) return s;
         }
       }
     }
   }
 
-  // 4. Fallback: VodPhim / Xink (`api.xink.pro`) direct slug or search
+  // 4. Fallback: VodPhim / Xink (`api.xink.pro`) direct slug or search (strictly verified)
   const tryXinkSlug = async (xSlug: string): Promise<MovieServer[]> => {
     const xink = await fetchJsonSafe(`${AURAFLIX_XINK_API}/phim/${encodeURIComponent(xSlug)}`, 3600);
     if (!xink?.status || !Array.isArray(xink.episodes)) return [];
-    return xink.episodes
+    const xm = xink.movie;
+    if (xm) {
+      if (!isTitleCompatible(xm.name, xm.origin_name, xm.year)) return [];
+      const xIsSeries = xm.type === 'tv' || xm.type === 'series' || xm.type === 'hoathinh';
+      if (opts?.mediaType === 'movie' && xIsSeries) return [];
+      if (opts?.mediaType === 'series' && xm.type === 'single') return [];
+    }
+    const servers = xink.episodes
       .map((s: any) => ({
         server_name: `AuraFlix VIP • ${s.server_name || 'Vietsub'}`,
         server_data: Array.isArray(s.server_data)
@@ -798,6 +844,7 @@ export async function fetchAuraflixEpisodesForWatch(
           : [],
       }))
       .filter((s: MovieServer) => s.server_data.length > 0);
+    return isServersTypeCompatible(servers) ? servers : [];
   };
 
   const directXink = await tryXinkSlug(cleanSlug);
@@ -811,9 +858,12 @@ export async function fetchAuraflixEpisodesForWatch(
     );
     const items: any[] = Array.isArray(searchRes?.items) ? searchRes.items : [];
     const hit = items.find((it) => {
-      if (opts?.year && it.year && Math.abs(opts.year - Number(it.year)) > 2) return false;
-      const ks = [normalizeMatchKey(it.name || ''), normalizeMatchKey(it.origin_name || '')];
-      return targetKeys.some((t) => ks.some((c) => t === c || (t.length >= 6 && c.includes(t))));
+      if (opts?.mediaType) {
+        const itSeries = it.type === 'tv' || it.type === 'series' || it.type === 'hoathinh';
+        if (opts.mediaType === 'movie' && itSeries) return false;
+        if (opts.mediaType === 'series' && it.type === 'single') return false;
+      }
+      return isTitleCompatible(it.name || '', it.origin_name || '', it.year);
     });
     if (hit?.slug) {
       const matchedXink = await tryXinkSlug(String(hit.slug));

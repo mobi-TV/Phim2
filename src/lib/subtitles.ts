@@ -369,6 +369,11 @@ function cleanSearchTitleForSub(rawTitle: string): string {
     .trim();
 }
 
+const SUB_MATCH_STOPWORDS = new Set([
+  'the', 'a', 'an', 'in', 'of', 'to', 'on', 'at', 'by', 'or', 'for', 'and', 'is', 'it',
+  'la', 'va', 'cua', 'cho', 'tu', 'voi',
+]);
+
 function computeTitleSimilarity(a: string, b: string): number {
   const tokenize = (s: string) =>
     cleanSearchTitleForSub(s)
@@ -377,14 +382,19 @@ function computeTitleSimilarity(a: string, b: string): number {
       .replace(/[\u0300-\u036f]/g, '')
       .replace(/[^a-z0-9\s]/g, ' ')
       .split(/\s+/)
-      .filter((t) => t.length >= 2);
+      .filter((t) => t.length >= 2 || /^\d+$/.test(t));
   const setA = new Set(tokenize(a));
   const setB = new Set(tokenize(b));
   if (setA.size === 0 || setB.size === 0) return 0;
   let inter = 0;
+  let substantiveInter = 0;
   for (const t of setA) {
-    if (setB.has(t)) inter++;
+    if (setB.has(t)) {
+      inter++;
+      if (!SUB_MATCH_STOPWORDS.has(t)) substantiveInter++;
+    }
   }
+  if (inter > 0 && substantiveInter === 0) return 0;
   return inter / Math.max(setA.size, setB.size);
 }
 
@@ -1649,6 +1659,18 @@ async function fetchSubtitleCatCandidates(opts: {
         const epFit = evaluateSeriesEpisodeFit(cleanRelease, opts.season, opts.episode);
         if (epFit === 'conflict') continue;
       }
+      // Strict anti-mismatch check: strip release tags/year/codec from SubtitleCat slug and verify title similarity
+      const releaseTitlePart = cleanRelease
+        .replace(/[-._]+/g, ' ')
+        .replace(/\b(19\d{2}|20\d{2}|2160p|1080p|720p|480p|bluray|webrip|web[\s-]?dl|hdrip|dvdrip|brrip|x264|x265|hevc|h264|aac|dts|yify|yts|rarbg|etrg|s\d{1,2}e\d{1,3}|complete|extended|unrated|directors?[\s-]?cut)\b.*/i, '')
+        .trim();
+      const relYearMatch = cleanRelease.match(/\b(19\d{2}|20\d{2})\b/);
+      if (opts.year && relYearMatch) {
+        const relYear = parseInt(relYearMatch[1], 10);
+        if (Math.abs(opts.year - relYear) > 2) continue;
+      }
+      const titleSim = computeTitleSimilarity(cleanQ, releaseTitlePart || cleanRelease.replace(/[-._]+/g, ' '));
+      if (titleSim < 0.6) continue;
 
       const pageUrl = `https://www.subtitlecat.com/${relPage}`;
       const pRes = await fetchWithTimeout(pageUrl, 3200, {

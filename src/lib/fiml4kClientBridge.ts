@@ -519,10 +519,18 @@ export async function clientFetchFiml4kEpisodesForWatch(
 
   if (resolvedSlug) {
     watch = await clientFetchWatchRaw(resolvedSlug);
-    if (watch?.movie && opts?.year) {
-      const tYr = parseInt(String(opts.year).slice(0, 4), 10);
-      const cYr = parseInt(String(watch.movie.year || '').slice(0, 4), 10);
-      if (tYr >= 1950 && cYr >= 1950 && Math.abs(tYr - cYr) > 2) {
+    if (watch?.movie) {
+      const isDirectTv =
+        watch.movie.mediaType === 'tv' || (Array.isArray(watch.episodes) && watch.episodes.length > 2);
+      const typeMismatch =
+        (opts?.mediaType === 'movie' && isDirectTv) ||
+        (opts?.mediaType === 'series' && !isDirectTv);
+      const vi = String(watch.movie.title?.vi || '');
+      const en = String(watch.movie.title?.en || '');
+      const titleMismatch =
+        Boolean(opts?.title || opts?.originName) &&
+        !isStrictTitleMatch(opts?.title || '', opts?.originName || '', opts?.year, vi, en, watch.movie.year);
+      if (typeMismatch || titleMismatch) {
         watch = null;
         resolvedSlug = '';
       }
@@ -541,6 +549,9 @@ export async function clientFetchFiml4kEpisodesForWatch(
     for (const candSlug of slugCands) {
       const w2 = await clientFetchWatchRaw(candSlug);
       if (w2?.movie) {
+        const isTv2 = w2.movie.mediaType === 'tv' || (Array.isArray(w2.episodes) && w2.episodes.length > 2);
+        if (opts.mediaType === 'movie' && isTv2) continue;
+        if (opts.mediaType === 'series' && !isTv2) continue;
         const vi = String(w2.movie.title?.vi || '');
         const en = String(w2.movie.title?.en || '');
         if (isStrictTitleMatch(opts.title || '', opts.originName, opts.year, vi, en, w2.movie.year)) {
@@ -571,6 +582,7 @@ export async function clientFetchFiml4kEpisodesForWatch(
       const matched = list.find((item) => {
         const isTv = item?.mediaType === 'tv' || Number(item?.epTotal || 0) > 1;
         if (opts.mediaType === 'series' && !isTv) return false;
+        if (opts.mediaType === 'movie' && isTv) return false;
         return isStrictTitleMatch(
           opts.title || '',
           opts.originName || '',

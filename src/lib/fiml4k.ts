@@ -841,11 +841,19 @@ function isStrictMatch(
   targetTitle: string,
   targetOrigin: string,
   targetYear: number | string | undefined,
-  cand: Fiml4kNormalizedItem
+  cand: Fiml4kNormalizedItem,
+  targetMediaType?: 'movie' | 'series'
 ): boolean {
+  if (targetMediaType) {
+    const candIsSeries = cand.type === 'series';
+    if (targetMediaType === 'movie' && candIsSeries) return false;
+    if (targetMediaType === 'series' && !candIsSeries) return false;
+  }
+
   const tYr = parseInt(String(targetYear || '').slice(0, 4), 10);
   const cYr = parseInt(String(cand.year || '').slice(0, 4), 10);
   const yearDiff = tYr >= 1950 && cYr >= 1950 ? Math.abs(tYr - cYr) : 0;
+  if (yearDiff > 2) return false;
 
   const targets = [normalizeTitleKey(targetTitle), normalizeTitleKey(targetOrigin)].filter((x) => x.length >= 2);
   const cands = [normalizeTitleKey(cand.name), normalizeTitleKey(cand.originName)].filter((x) => x.length >= 2);
@@ -856,7 +864,7 @@ function isStrictMatch(
       if (t === c && yearDiff <= 2) return true;
       if (yearDiff <= 1 && t.length >= 5 && c.length >= 5 && (t.includes(c) || c.includes(t))) {
         const ratio = Math.min(t.length, c.length) / Math.max(t.length, c.length);
-        if (ratio >= 0.7) return true;
+        if (ratio >= 0.75) return true;
       }
     }
   }
@@ -877,10 +885,18 @@ export async function findFiml4kWatchMatch(opts: {
 
   if (resolvedSlug) {
     watch = await fetchFiml4kWatchData(resolvedSlug, false, 4500);
-    if (watch?.movie && opts.year) {
-      const tYr = parseInt(String(opts.year).slice(0, 4), 10);
-      const cYr = parseInt(String(watch.movie.year || '').slice(0, 4), 10);
-      if (tYr >= 1950 && cYr >= 1950 && Math.abs(tYr - cYr) > 2) {
+    if (watch?.movie) {
+      const normDirect = normalizeFiml4kItem(watch.movie);
+      const isDirectTv =
+        watch.movie.mediaType === 'tv' || (Array.isArray(watch.episodes) && watch.episodes.length > 2);
+      const typeMismatch =
+        (opts.mediaType === 'movie' && isDirectTv) ||
+        (opts.mediaType === 'series' && !isDirectTv);
+      const titleMismatch =
+        Boolean((opts.title || opts.originName) && normDirect) &&
+        !isStrictMatch(opts.title || '', opts.originName || '', opts.year, normDirect!, opts.mediaType);
+
+      if (typeMismatch || titleMismatch) {
         watch = null;
         resolvedSlug = '';
       }
@@ -899,7 +915,7 @@ export async function findFiml4kWatchMatch(opts: {
       const w2 = await fetchFiml4kWatchData(enSlug, false, 3600);
       if (w2?.movie) {
         const norm2 = normalizeFiml4kItem(w2.movie);
-        if (norm2 && isStrictMatch(opts.title || '', opts.originName, opts.year, norm2)) {
+        if (norm2 && isStrictMatch(opts.title || '', opts.originName, opts.year, norm2, opts.mediaType)) {
           watch = w2;
           resolvedSlug = enSlug;
           break;
@@ -926,8 +942,7 @@ export async function findFiml4kWatchMatch(opts: {
     for (const q of queries) {
       const results = await searchFiml4k(q, 10, 3800);
       const matched = results.find((item) => {
-        if (opts.mediaType === 'series' && item.type !== 'series') return false;
-        return isStrictMatch(opts.title || '', opts.originName || '', opts.year, item);
+        return isStrictMatch(opts.title || '', opts.originName || '', opts.year, item, opts.mediaType);
       });
       if (matched?.slug) {
         const w3 = await fetchFiml4kWatchData(matched.slug, false, 4500);
